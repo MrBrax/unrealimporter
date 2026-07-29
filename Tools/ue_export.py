@@ -67,12 +67,13 @@ CONFIG_LIMIT = 0   # max meshes to export (0 = no limit). Override with UE_EXPOR
 ROLE_SUFFIXES = {
     "alb": ["_alb", "_albedo", "_basecolor", "_basecolour", "_color", "_d", "_diff", "_b"],
     "nrm": ["_nrm", "_normal", "_n"],
-    "rma": ["_rma", "_orm", "_arm", "_mra"],
+    "rma": ["_rma", "_orm", "_arm", "_mra", "_aorm"],
     "rough": ["_rough", "_roughness", "_r"],
     "metal": ["_metal", "_metallic", "_m"],
     "ao": ["_ao", "_occlusion"],
     "emissive": ["_emissive", "_emis", "_emm", "_glow", "_e"],
-    "opacity": ["_opacity", "_mask", "_alpha"],
+    # "_o" is single-letter but tested after "_ao"/"_occlusion", so an AO map can't claim it.
+    "opacity": ["_opacity", "_opac", "_mask", "_alpha", "_o"],
     # Used by terrain + decal resources (complex.shader has no slot). "_h" is the common
     # Megascans/Fab suffix; it's single-letter but so are _d/_n/_r/_m here, and the trailing
     # underscore keeps it from matching words like "rough" or "cloth".
@@ -82,7 +83,9 @@ ROLE_SUFFIXES = {
 # Channel layout of a packed ORM-family texture, as (role of R, G, B). Megascans ships
 # _ORM (occlusion/roughness/metallic) while Fab packs ship _RMA - splitting one as the
 # other silently swaps roughness and AO, so the layout travels in the manifest.
-RMA_ORDERS = ["rma", "orm", "arm", "mra"]
+# "aorm" is the same layout as "orm" (the A is the AO the O already names) and must come
+# FIRST: the alternation is ordered, so a shorter match would claim the token instead.
+RMA_ORDERS = ["aorm", "rma", "orm", "arm", "mra"]
 
 log = unreal.log
 warn = unreal.log_warning

@@ -63,6 +63,18 @@ public static class TextureProcessor
 		Directory.CreateDirectory( outputTextureDir );
 		var result = new ProcessedTextures();
 
+		// --- Opacity (dedicated map) ---
+		// Cutout foliage and thatch ship their mask as its OWN texture and leave the albedo
+		// fully opaque, so there is no alpha for the colour block below to extract. A texture
+		// Unreal explicitly bound to an opacity parameter wins over the albedo's alpha; done
+		// first so that alpha still serves as the fallback when this map is missing.
+		if ( alphaRole == AlphaRole.Translucency && !string.IsNullOrEmpty( mat.Opacity ) )
+		{
+			using var opacity = Load( stagingDir, mat.Opacity, maxTextureSize );
+			if ( opacity is not null )
+				result.Alpha = Save( ExtractChannel( opacity, DominantChannel( opacity, includeAlpha: true ) ), outputTextureDir, baseName, "alpha", dispose: true );
+		}
+
 		// --- Color (+ alpha) ---
 		if ( !string.IsNullOrEmpty( mat.Alb ) )
 		{
@@ -75,7 +87,7 @@ public static class TextureProcessor
 				// the result, so we keep the albedo pristine and leave tint inert in the vmat.
 				result.Color = Save( alb, outputTextureDir, baseName, "color" );
 
-				if ( !alb.IsOpaque() && alphaRole != AlphaRole.Ignore )
+				if ( result.Alpha is null && !alb.IsOpaque() && alphaRole != AlphaRole.Ignore )
 				{
 					if ( alphaRole == AlphaRole.SelfIllum )
 						result.SelfIllumMask = Save( ExtractAlpha( alb ), outputTextureDir, baseName, "selfillum", dispose: true );
@@ -151,7 +163,10 @@ public static class TextureProcessor
 	/// </summary>
 	static (int rough, int metal, int ao) RmaChannels( string order ) => (order ?? "rma").ToLowerInvariant() switch
 	{
-		"orm" or "arm" => (1, 2, 0),
+		// "aorm" is "orm" spelled out - the leading A is the occlusion the O already names.
+		// Read as plain RMA it binds the ROUGHNESS map as metalness (a near-white metal mask)
+		// and the empty metal channel as AO (fully black), which wrecks the lighting.
+		"orm" or "arm" or "aorm" => (1, 2, 0),
 		"mra" => (1, 0, 2),
 		_ => (0, 1, 2),
 	};
@@ -208,26 +223,39 @@ public static class TextureProcessor
 		return fileName;
 	}
 
-	/// <summary>Index (0=R,1=G,2=B) of the channel carrying the mask data (widest value range).</summary>
-	static int DominantChannel( Bitmap src )
+	/// <summary>
+	/// Index (0=R,1=G,2=B,3=A) of the channel carrying the mask data (widest value range).
+	/// includeAlpha lets alpha win - opacity maps are sometimes white RGB with the cutout in
+	/// alpha, whereas a tint mask never lives there and would only be spoiled by considering it.
+	/// </summary>
+	static int DominantChannel( Bitmap src, bool includeAlpha = false )
 	{
 		var px = src.GetPixels();
-		float minR = 1, maxR = 0, minG = 1, maxG = 0, minB = 1, maxB = 0;
+		var min = new[] { 1f, 1f, 1f, 1f };
+		var max = new[] { 0f, 0f, 0f, 0f };
 
 		// Sample sparsely - masks are large and uniform enough that this is plenty.
 		int step = Math.Max( 1, px.Length / 100000 );
 		for ( int i = 0; i < px.Length; i += step )
 		{
 			var c = px[i];
-			if ( c.r < minR ) minR = c.r; if ( c.r > maxR ) maxR = c.r;
-			if ( c.g < minG ) minG = c.g; if ( c.g > maxG ) maxG = c.g;
-			if ( c.b < minB ) minB = c.b; if ( c.b > maxB ) maxB = c.b;
+			var v = new[] { c.r, c.g, c.b, c.a };
+			for ( int n = 0; n < 4; n++ )
+			{
+				if ( v[n] < min[n] ) min[n] = v[n];
+				if ( v[n] > max[n] ) max[n] = v[n];
+			}
 		}
 
-		float rangeR = maxR - minR, rangeG = maxG - minG, rangeB = maxB - minB;
-		if ( rangeB >= rangeR && rangeB >= rangeG ) return 2;
-		if ( rangeG >= rangeR && rangeG >= rangeB ) return 1;
-		return 0;
+		int count = includeAlpha ? 4 : 3;
+		int best = 0;
+		for ( int n = 1; n < count; n++ )
+		{
+			if ( max[n] - min[n] > max[best] - min[best] )
+				best = n;
+		}
+
+		return best;
 	}
 
 	/// <summary>
@@ -285,14 +313,14 @@ public static class TextureProcessor
 		return bmp;
 	}
 
-	/// <summary>New grayscale bitmap from one channel (0=R, 1=G, 2=B).</summary>
+	/// <summary>New grayscale bitmap from one channel (0=R, 1=G, 2=B, 3=A).</summary>
 	static Bitmap ExtractChannel( Bitmap src, int channel )
 	{
 		var pixels = src.GetPixels();
 		for ( int i = 0; i < pixels.Length; i++ )
 		{
 			var c = pixels[i];
-			float v = channel == 0 ? c.r : channel == 1 ? c.g : c.b;
+			float v = channel == 0 ? c.r : channel == 1 ? c.g : channel == 2 ? c.b : c.a;
 			pixels[i] = new Color( v, v, v, 1f );
 		}
 
