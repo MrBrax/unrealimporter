@@ -220,9 +220,15 @@ def list_static_meshes(paths):
     found = []
     seen = set()
     for base in paths:
-        for obj_path in eal.list_assets(base, recursive=True, include_folder=False):
+        log("Listing assets under {}...".format(base))
+        obj_paths = eal.list_assets(base, recursive=True, include_folder=False)
+        for i, obj_path in enumerate(obj_paths):
             if obj_path in seen:
                 continue
+            # load_asset pulls the whole package off disk - minutes for a big folder, and
+            # the s&box tool has nothing to show for it unless we say where we are.
+            if i % 25 == 0:
+                log("Loading asset {}/{}...".format(i + 1, len(obj_paths)))
             asset = unreal.load_asset(obj_path)
             if isinstance(asset, unreal.StaticMesh):
                 seen.add(obj_path)
@@ -236,7 +242,10 @@ def load_selection(asset_paths):
     A selection can mix the two - meshes go through the FBX pipeline, materials produce a
     standalone vmat. Anything else (textures, blueprints...) is ignored with a warning."""
     meshes, materials, seen = [], [], set()
-    for p in asset_paths:
+    for i, p in enumerate(asset_paths):
+        # One log line per asset: loading a big selection is a long silent stretch otherwise,
+        # and these are cheap next to the package load itself.
+        log("Loading {}/{}: {}".format(i + 1, len(asset_paths), p.rsplit("/", 1)[-1]))
         asset = unreal.load_asset(p)
         if asset is None:
             warn("could not load asset: {}".format(p))
@@ -644,7 +653,13 @@ def collect_scene(actors):
     max_instances = int(os.environ.get("UE_EXPORT_MAX_INSTANCES", "1000"))
     landscapes = 0
 
-    for actor in actors:
+    log("Walking {} level actors...".format(len(actors)))
+    for i, actor in enumerate(actors):
+        # A World Partition level is tens of thousands of actors; report often enough that
+        # the s&box side can tell walking from hanging.
+        if i and i % 250 == 0:
+            log("Walked {}/{} actors ({} placements so far)".format(i, len(actors), len(placements)))
+
         label = str(actor.get_actor_label())
         cls = actor.get_class().get_name()
 
@@ -794,12 +809,14 @@ def export_materials(materials, out_dir, manifest, exported_textures, offset=0, 
 def scene_mode(map_path, out_dir, limit):
     log("=== ue_export: scene mode, map {} -> {} ===".format(map_path, out_dir))
 
+    log("Loading map {} (this is the slowest step for a big level)...".format(map_path))
     if not unreal.EditorLoadingAndSavingUtils.load_map(map_path):
         err("could not load map: {}".format(map_path))
         return None
 
     load_world_partition_actors()
 
+    log("Gathering level actors...")
     try:
         actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
     except Exception:
@@ -858,6 +875,7 @@ def main():
         with open(assets_file) as fh:
             asset_paths = [ln.strip() for ln in fh if ln.strip()]
         log("=== ue_export: {} selected asset(s) from file -> {} ===".format(len(asset_paths), out_dir))
+        log("Loading {} selected asset(s)...".format(len(asset_paths)))
         meshes, materials = load_selection(asset_paths)
     elif assets_env:
         asset_paths = [p for p in assets_env.split(";") if p.strip()]

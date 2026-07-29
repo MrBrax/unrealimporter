@@ -500,6 +500,7 @@ public class UnrealImportWindow : Widget
 	ComboBox materialOutputCombo;
 	ComboBox perAssetFolderCombo;
 	Label perAssetFolderLabel;
+	ComboBox maxTextureSizeCombo;
 
 	/// <summary>Combo item order - the layout row adds items in exactly this order.</summary>
 	static readonly ImportLayout[] LayoutOrder = { ImportLayout.Grouped, ImportLayout.Flat, ImportLayout.ClassicSource, ImportLayout.PerAsset };
@@ -515,6 +516,13 @@ public class UnrealImportWindow : Widget
 
 	/// <summary>Per-asset folder-name depth: the combo index IS the depth (0 = asset's own name).</summary>
 	int PerAssetFolderDepth => perAssetFolderCombo?.CurrentIndex ?? 0;
+
+	/// <summary>Combo item order - the texture size row adds items in exactly this order. 0 = no cap.</summary>
+	static readonly int[] MaxTextureSizeOrder = { 0, 4096, 2048, 1024, 512 };
+
+	int MaxTextureSize => maxTextureSizeCombo is null
+		? 0
+		: MaxTextureSizeOrder[Math.Clamp( maxTextureSizeCombo.CurrentIndex, 0, MaxTextureSizeOrder.Length - 1 )];
 
 	string Subfolder() => subfolderEdit?.Text ?? "";
 
@@ -549,7 +557,7 @@ public class UnrealImportWindow : Widget
 		Layout.Add( new WarningBox(
 			"Select an Unreal project folder, tick the meshes and materials you want, and export.\n" +
 			"This runs a headless Unreal pass to extract FBX + textures, then generates vmdl/vmat.\n" +
-			"The editor may be unresponsive while Unreal runs.", this ) );
+			"A big pack takes minutes - the status line below tracks every phase.", this ) );
 
 		// Project row
 		{
@@ -745,6 +753,35 @@ public class UnrealImportWindow : Widget
 			{
 				Color = Theme.TextControl.WithAlpha( 0.5f ),
 				ToolTip = "Which folder each asset's subfolder is named after, when using the Per Asset layout.",
+			}, xSpan: 3 );
+
+			// Row 5: texture size ceiling. Fab/Megascans ship 4K (sometimes 8K) maps that a
+			// prop the size of a crate has no use for - capping them here cuts the import time
+			// as well as the disk, since every per-pixel pass runs on the smaller bitmap.
+			grid.AddCell( 0, 5, new Label( "Max texture size", this ) { FixedWidth = LabelWidth } );
+
+			maxTextureSizeCombo = new ComboBox( this ) { MinimumWidth = 180 };
+			maxTextureSizeCombo.AddItem( "Original", icon: "photo_size_select_actual",
+				description: "Keep whatever the pack ships - no resizing" );
+			maxTextureSizeCombo.AddItem( "4096", icon: "photo_size_select_large",
+				description: "Downscale anything larger than 4K" );
+			maxTextureSizeCombo.AddItem( "2048", icon: "photo_size_select_large",
+				description: "Downscale anything larger than 2K - a good default for props" );
+			maxTextureSizeCombo.AddItem( "1024", icon: "photo_size_select_small",
+				description: "Downscale anything larger than 1K" );
+			maxTextureSizeCombo.AddItem( "512", icon: "photo_size_select_small",
+				description: "Downscale anything larger than 512 - small props and blockout" );
+
+			maxTextureSizeCombo.CurrentIndex = Math.Clamp(
+				EditorCookie.Get( "unreal_import_max_texture_size", 0 ), 0, MaxTextureSizeOrder.Length - 1 );
+			maxTextureSizeCombo.ItemChanged += () =>
+				EditorCookie.Set( "unreal_import_max_texture_size", maxTextureSizeCombo.CurrentIndex );
+			grid.AddCell( 1, 5, maxTextureSizeCombo.StyleInput() );
+
+			grid.AddCell( 2, 5, new Label( "Smaller = faster import", this )
+			{
+				Color = Theme.TextControl.WithAlpha( 0.5f ),
+				ToolTip = "Textures bigger than this are resampled down on the longest edge, keeping their aspect ratio. Never upscales.",
 			}, xSpan: 3 );
 
 			// Only the field columns absorb extra width; the label columns stay tight.
@@ -1323,6 +1360,7 @@ public class UnrealImportWindow : Widget
 				lightScale: LightScale(),
 				materialOutput: SelectedMaterialOutput,
 				perAssetFolderDepth: PerAssetFolderDepth,
+				maxTextureSize: MaxTextureSize,
 				onProgress: ( done, total, name ) => ApplyProgress( progress, new ExportEvent( done, total, $"Importing {name}" ) ) );
 
 			var msg = $"Imported {summary.Models} model(s), {summary.Materials} material(s), {summary.Textures} texture(s).\n" +
@@ -1388,6 +1426,7 @@ public class UnrealImportWindow : Widget
 				lightScale: LightScale(),
 				materialOutput: SelectedMaterialOutput,
 				perAssetFolderDepth: PerAssetFolderDepth,
+				maxTextureSize: MaxTextureSize,
 				onProgress: ( done, total, name ) => ApplyProgress( progress, new ExportEvent( done, total, $"Importing {name}" ) ) );
 
 			var msg = $"Imported {summary.Models} model(s), {summary.Materials} material(s), {summary.Textures} texture(s).\n\n" +

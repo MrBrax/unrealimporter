@@ -53,7 +53,12 @@ public static class TextureProcessor
 	/// resources take a single RMO texture, so splitting and re-packing would be lossy churn.
 	/// </param>
 	/// <param name="wantHeight">Also process the displacement map (terrain + decal resources use it).</param>
-	public static ProcessedTextures Process( ManifestMaterial mat, string stagingDir, string outputTextureDir, string baseName, AlphaRole alphaRole = AlphaRole.Translucency, bool packRmo = false, bool wantHeight = false )
+	/// <param name="maxTextureSize">
+	/// Downscale anything larger than this on the longest edge (0 = keep the source size).
+	/// Applied at LOAD time, so the channel splits and per-pixel passes below run on the
+	/// smaller bitmap too - a 4K pack imports several times faster at 1K.
+	/// </param>
+	public static ProcessedTextures Process( ManifestMaterial mat, string stagingDir, string outputTextureDir, string baseName, AlphaRole alphaRole = AlphaRole.Translucency, bool packRmo = false, bool wantHeight = false, int maxTextureSize = 0 )
 	{
 		Directory.CreateDirectory( outputTextureDir );
 		var result = new ProcessedTextures();
@@ -61,7 +66,7 @@ public static class TextureProcessor
 		// --- Color (+ alpha) ---
 		if ( !string.IsNullOrEmpty( mat.Alb ) )
 		{
-			using var alb = Load( stagingDir, mat.Alb );
+			using var alb = Load( stagingDir, mat.Alb, maxTextureSize );
 			if ( alb is not null )
 			{
 				// Export the albedo UNTOUCHED. Fab/Megascans albedos already contain the final
@@ -83,7 +88,7 @@ public static class TextureProcessor
 		// --- Normal (flip green) ---
 		if ( !string.IsNullOrEmpty( mat.Nrm ) )
 		{
-			using var nrm = Load( stagingDir, mat.Nrm );
+			using var nrm = Load( stagingDir, mat.Nrm, maxTextureSize );
 			if ( nrm is not null )
 				result.Normal = Save( FlipGreen( nrm ), outputTextureDir, baseName, "normal", dispose: true );
 		}
@@ -91,7 +96,7 @@ public static class TextureProcessor
 		// --- Packed RMA/ORM -> roughness / metallic / ao (or one repacked RMO) ---
 		if ( !string.IsNullOrEmpty( mat.Rma ) )
 		{
-			using var rma = Load( stagingDir, mat.Rma );
+			using var rma = Load( stagingDir, mat.Rma, maxTextureSize );
 			if ( rma is not null )
 			{
 				var (rough, metal, ao) = RmaChannels( mat.RmaOrder );
@@ -108,13 +113,13 @@ public static class TextureProcessor
 		}
 
 		// --- Explicit single-channel maps (override RMA-derived if both somehow present) ---
-		ProcessSingle( mat.Rough, stagingDir, outputTextureDir, baseName, "roughness", ref result.Roughness );
-		ProcessSingle( mat.Metal, stagingDir, outputTextureDir, baseName, "metallic", ref result.Metallic );
-		ProcessSingle( mat.Ao, stagingDir, outputTextureDir, baseName, "ao", ref result.Ao );
-		ProcessSingle( mat.Emissive, stagingDir, outputTextureDir, baseName, "emissive", ref result.Emissive );
+		ProcessSingle( mat.Rough, stagingDir, outputTextureDir, baseName, "roughness", ref result.Roughness, maxTextureSize );
+		ProcessSingle( mat.Metal, stagingDir, outputTextureDir, baseName, "metallic", ref result.Metallic, maxTextureSize );
+		ProcessSingle( mat.Ao, stagingDir, outputTextureDir, baseName, "ao", ref result.Ao, maxTextureSize );
+		ProcessSingle( mat.Emissive, stagingDir, outputTextureDir, baseName, "emissive", ref result.Emissive, maxTextureSize );
 
 		if ( wantHeight )
-			ProcessSingle( mat.Height, stagingDir, outputTextureDir, baseName, "height", ref result.Height );
+			ProcessSingle( mat.Height, stagingDir, outputTextureDir, baseName, "height", ref result.Height, maxTextureSize );
 
 		// A material with separate maps still owes a decal one packed RMO - build it from
 		// whichever of the three exist (missing channels stay black).
@@ -130,7 +135,7 @@ public static class TextureProcessor
 		// mask lives in B), so pick whichever channel actually carries data.
 		if ( !string.IsNullOrEmpty( mat.TintMask ) )
 		{
-			using var mask = Load( stagingDir, mat.TintMask );
+			using var mask = Load( stagingDir, mat.TintMask, maxTextureSize );
 			if ( mask is not null )
 				result.TintMask = Save( ExtractChannel( mask, DominantChannel( mask ) ), outputTextureDir, baseName, "tintmask", dispose: true );
 		}
@@ -151,24 +156,46 @@ public static class TextureProcessor
 		_ => (0, 1, 2),
 	};
 
-	static void ProcessSingle( string rel, string stagingDir, string outDir, string baseName, string role, ref string slot )
+	static void ProcessSingle( string rel, string stagingDir, string outDir, string baseName, string role, ref string slot, int maxSize = 0 )
 	{
 		if ( string.IsNullOrEmpty( rel ) )
 			return;
 
-		using var bmp = Load( stagingDir, rel );
+		using var bmp = Load( stagingDir, rel, maxSize );
 		if ( bmp is not null )
 			slot = Save( bmp, outDir, baseName, role );
 	}
 
-	static Bitmap Load( string stagingDir, string relPath )
+	static Bitmap Load( string stagingDir, string relPath, int maxSize = 0 )
 	{
 		var abs = Path.Combine( stagingDir, relPath.Replace( '/', Path.DirectorySeparatorChar ) );
 		if ( !File.Exists( abs ) )
 			return null;
 
 		var bmp = Bitmap.CreateFromBytes( File.ReadAllBytes( abs ) );
-		return bmp is not null && bmp.IsValid ? bmp : null;
+		if ( bmp is null || !bmp.IsValid )
+			return null;
+
+		return Downscale( bmp, maxSize );
+	}
+
+	/// <summary>
+	/// Shrink a bitmap so neither edge exceeds maxSize, keeping its aspect ratio. Returns the
+	/// original when it already fits (or when maxSize is 0), so the caller always owns exactly
+	/// one bitmap. Never upscales - the cap is a ceiling, not a target.
+	/// </summary>
+	static Bitmap Downscale( Bitmap bmp, int maxSize )
+	{
+		if ( maxSize <= 0 || (bmp.Width <= maxSize && bmp.Height <= maxSize) )
+			return bmp;
+
+		float scale = maxSize / (float)Math.Max( bmp.Width, bmp.Height );
+		int w = Math.Max( 1, (int)MathF.Round( bmp.Width * scale ) );
+		int h = Math.Max( 1, (int)MathF.Round( bmp.Height * scale ) );
+
+		var resized = bmp.Resize( w, h );
+		bmp.Dispose();
+		return resized;
 	}
 
 	static string Save( Bitmap bmp, string outDir, string baseName, string role, bool dispose = false )

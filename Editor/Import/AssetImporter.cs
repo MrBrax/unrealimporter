@@ -171,7 +171,8 @@ public static class AssetImporter
 	/// 0 = the asset's own name (e.g. mi_sjfnbeaa). Fab/Megascans bury the real name a couple of
 	/// folders up (.../Fine_American_Road_sjfnbeaa/Medium/MI_sjfnbeaa), so 2 gives a readable folder.
 	/// </param>
-	public static async Task<ImportSummary> Import( ImportManifest manifest, string stagingDir, string outputRoot, CancellationToken progressToken, ImportLayout layout = ImportLayout.Grouped, string subfolder = null, Action<int, int, string> onProgress = null, bool generateLods = true, float lightScale = 1f, MaterialOutput materialOutput = MaterialOutput.Material, int perAssetFolderDepth = 0 )
+	/// <param name="maxTextureSize">Cap every written texture's longest edge, downscaling bigger sources (0 = keep as-is).</param>
+	public static async Task<ImportSummary> Import( ImportManifest manifest, string stagingDir, string outputRoot, CancellationToken progressToken, ImportLayout layout = ImportLayout.Grouped, string subfolder = null, Action<int, int, string> onProgress = null, bool generateLods = true, float lightScale = 1f, MaterialOutput materialOutput = MaterialOutput.Material, int perAssetFolderDepth = 0, int maxTextureSize = 0 )
 	{
 		var assetsDir = FindAssetsDir( outputRoot ) ?? Sandbox.Project.Current?.GetAssetsPath();
 		if ( string.IsNullOrEmpty( assetsDir ) )
@@ -218,10 +219,16 @@ public static class AssetImporter
 				needsMirror.Add( p.Mesh );
 		}
 
-		foreach ( var asset in manifest.Assets )
+		for ( int i = 0; i < manifest.Assets.Count; i++ )
 		{
+			var asset = manifest.Assets[i];
 			progressToken.ThrowIfCancellationRequested();
-			onProgress?.Invoke( manifest.Assets.IndexOf( asset ) + 1, totalAssets, asset.Asset );
+
+			// Everything below is synchronous and slow (per-pixel texture passes, model
+			// compiles), so hand the editor's event loop a chance to repaint between assets -
+			// without this the whole import is one frozen window with a stale progress bar.
+			await Task.Delay( 1, progressToken );
+			onProgress?.Invoke( i + 1, totalAssets, asset.Asset );
 
 			if ( string.IsNullOrEmpty( asset.Fbx ) )
 			{
@@ -249,12 +256,17 @@ public static class AssetImporter
 			{
 				var baseName = MaterialBaseName( mat );
 
+				// A single material is seconds of texture work at 4K, and a mesh can have a
+				// dozen - report each one, or the asset line alone looks stalled.
+				onProgress?.Invoke( i + 1, totalAssets, $"{asset.Asset} - {baseName}" );
+				await Task.Delay( 1, progressToken );
+
 				// s&box reads the FBX material *node* name, which Unreal writes as the assigned
 				// material (the MI, e.g. "MI_OilBarrel_01a") - NOT the DCC slot label ("lambert2",
 				// which ends up unused). So the remap must key off the material name.
 				var remapKey = !string.IsNullOrEmpty( mat.Material ) ? mat.Material : mat.Slot;
 
-				var vmatContent = await WriteVmat( mat, baseName, stagingDir, assetsDir, materialsDir, texturesDir, writtenVmats, summary, progressToken );
+				var vmatContent = await WriteVmat( mat, baseName, stagingDir, assetsDir, materialsDir, texturesDir, writtenVmats, summary, progressToken, maxTextureSize );
 				remaps.Add( (remapKey, vmatContent) );
 			}
 
@@ -263,6 +275,9 @@ public static class AssetImporter
 			// suffixes (MI_Escalator_01a + MI_Escalator_01a_3). Those suffixed nodes need
 			// remaps too, or the engine hunts for a literal "mi_escalator_01a_3.vmat".
 			remaps.AddRange( SuffixedRemaps( fbxDst, remaps ) );
+
+			onProgress?.Invoke( i + 1, totalAssets, $"{asset.Asset} - compiling model" );
+			await Task.Delay( 1, progressToken );
 
 			// Write the model, then verify it compiles. Hull-from-render chokes on some
 			// geometry (dense foliage cards -> "Inconsistent hull geometry"), so fall back
@@ -314,7 +329,7 @@ public static class AssetImporter
 					mirroredByGamePath[asset.GamePath] = ToContentPath( assetsDir, mirrorPath );
 			}
 
-			Log.Info( $"[{manifest.Assets.IndexOf( asset ) + 1}/{manifest.Assets.Count}] Imported {asset.Asset} -> {vmdlPath}" +
+			Log.Info( $"[{i + 1}/{manifest.Assets.Count}] Imported {asset.Asset} -> {vmdlPath}" +
 				(usedHullMode != "HullPerElement" ? $" (collision: {usedHullMode ?? "none"})" : "") );
 		}
 
@@ -331,6 +346,7 @@ public static class AssetImporter
 
 			var name = mat.Asset ?? mat.Material ?? "material";
 			onProgress?.Invoke( manifest.Assets.Count + manifest.Materials.IndexOf( mat ) + 1, totalAssets, name );
+			await Task.Delay( 1, progressToken );
 
 			var baseName = MaterialBaseName( mat );
 			// A standalone material is its own asset, so PerAsset gives it its own folder.
@@ -339,15 +355,15 @@ public static class AssetImporter
 			string written;
 			if ( materialOutput == MaterialOutput.Terrain )
 			{
-				written = WriteTerrainMaterial( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary );
+				written = WriteTerrainMaterial( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary, maxTextureSize );
 			}
 			else if ( materialOutput == MaterialOutput.Decal )
 			{
-				written = WriteDecal( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary );
+				written = WriteDecal( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary, maxTextureSize );
 			}
 			else
 			{
-				written = await WriteVmat( mat, baseName, stagingDir, assetsDir, matDir, texDir, writtenVmats, summary, progressToken );
+				written = await WriteVmat( mat, baseName, stagingDir, assetsDir, matDir, texDir, writtenVmats, summary, progressToken, maxTextureSize );
 
 				// A vmat is just a file we wrote - nothing compiles it for us here (a model
 				// would have pulled it in), so register it or it won't show in the asset
@@ -378,7 +394,7 @@ public static class AssetImporter
 	/// Returns the vmat's content path. Shared by mesh slots and standalone material imports.
 	/// </summary>
 	static async Task<string> WriteVmat( ManifestMaterial mat, string baseName, string stagingDir, string assetsDir,
-		string materialsDir, string texturesDir, Dictionary<string, string> writtenVmats, ImportSummary summary, CancellationToken token )
+		string materialsDir, string texturesDir, Dictionary<string, string> writtenVmats, ImportSummary summary, CancellationToken token, int maxTextureSize = 0 )
 	{
 		var cacheKey = $"{materialsDir}|{baseName}";
 		if ( writtenVmats.TryGetValue( cacheKey, out var existing ) )
@@ -387,7 +403,7 @@ public static class AssetImporter
 		var emissive = EmissiveParams( mat );
 		var alphaRole = AlphaRoleFor( mat, emissive is not null );
 
-		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, alphaRole );
+		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, alphaRole, maxTextureSize: maxTextureSize );
 		summary.Textures += CountTextures( tex );
 
 		// Self-illum source: dedicated emissive texture wins, else the albedo-alpha mask.
@@ -431,9 +447,9 @@ public static class AssetImporter
 	/// metallic texture has nowhere to go and is reported rather than silently dropped.
 	/// </summary>
 	static string WriteTerrainMaterial( ManifestMaterial mat, string baseName, string stagingDir, string assetsDir,
-		string materialsDir, string texturesDir, ImportSummary summary )
+		string materialsDir, string texturesDir, ImportSummary summary, int maxTextureSize = 0 )
 	{
-		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, AlphaRole.Ignore, packRmo: false, wantHeight: true );
+		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, AlphaRole.Ignore, packRmo: false, wantHeight: true, maxTextureSize: maxTextureSize );
 		summary.Textures += CountTextures( tex );
 
 		var path = Path.Combine( materialsDir, baseName + ".tmat" );
@@ -466,10 +482,10 @@ public static class AssetImporter
 	/// material makes a decal that covers its whole quad.
 	/// </summary>
 	static string WriteDecal( ManifestMaterial mat, string baseName, string stagingDir, string assetsDir,
-		string materialsDir, string texturesDir, ImportSummary summary )
+		string materialsDir, string texturesDir, ImportSummary summary, int maxTextureSize = 0 )
 	{
 		// Keep the albedo's alpha as the decal mask whatever the Unreal blend mode says.
-		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, AlphaRole.Ignore, packRmo: true, wantHeight: true );
+		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, AlphaRole.Ignore, packRmo: true, wantHeight: true, maxTextureSize: maxTextureSize );
 		summary.Textures += CountTextures( tex );
 
 		var path = Path.Combine( materialsDir, baseName + ".decal" );

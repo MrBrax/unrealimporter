@@ -74,10 +74,22 @@ public static class HeadlessExporter
 		// Marketplace packs often force-enable plugins that no longer ship with the engine
 		// (NVIDIA Ansel is the classic) - Unreal hard-fatals on those at boot. Launch a
 		// sanitized temp .uproject with the missing ones marked Optional instead.
+		//
+		// This walks the whole engine + project plugin trees looking for .uplugin files, which
+		// is seconds of disk work on a big install - off the UI thread, and announced, or it
+		// reads as the editor hanging before anything has even started.
 		string tempUproject = null;
+		onProgress?.Invoke( new ExportEvent( null, null, "Checking project plugins..." ) );
 		try
 		{
-			uprojectPath = SanitizeUproject( editorCmd, uprojectPath, out tempUproject );
+			var sanitized = await Task.Run( () =>
+			{
+				var path = SanitizeUproject( editorCmd, uprojectPath, out var temp );
+				return (path, temp);
+			}, progressToken );
+
+			uprojectPath = sanitized.path;
+			tempUproject = sanitized.temp;
 		}
 		catch ( Exception e )
 		{
@@ -128,8 +140,8 @@ public static class HeadlessExporter
 				catch { }
 			} );
 
-			onProgress?.Invoke( new ExportEvent( null, null, "Starting Unreal..." ) );
-
+			// TailLog owns the status line from here - it emits immediately and then keeps a
+			// heartbeat going, so there's no silent gap to fill in.
 			var tail = TailLog( proc, logPath, onProgress );
 
 			try
@@ -245,11 +257,47 @@ public static class HeadlessExporter
 		return tempUproject;
 	}
 
+	/// <summary>How long a phase may go without an update before its elapsed time is re-emitted.</summary>
+	static readonly TimeSpan Heartbeat = TimeSpan.FromSeconds( 2 );
+
+	/// <summary>
+	/// Coarse phases recognised in Unreal's OWN boot log. Booting a marketplace project
+	/// headlessly is a thousand-odd log lines and a minute-plus of wall clock before our
+	/// script gets a word in, and reporting nothing through it is indistinguishable from a
+	/// hang. Ordered earliest-to-latest and matched monotonically (a phase never goes
+	/// backwards), because the categories interleave freely.
+	/// </summary>
+	static readonly (string Marker, string Phase)[] BootPhases =
+	{
+		( "LogInit", "Unreal starting up" ),
+		( "LogPluginManager: Mounting", "Unreal: mounting plugins" ),
+		( "LogTargetPlatformManager", "Unreal: loading target platforms" ),
+		( "LogDerivedDataCache", "Unreal: opening the derived data cache" ),
+		( "LogAssetRegistry", "Unreal: reading the asset registry" ),
+		( "LogPython", "Unreal: starting Python" ),
+	};
+
+	/// <summary>Index into <see cref="BootPhases"/> for a raw log line, or -1 for noise.</summary>
+	static int BootPhase( string line )
+	{
+		for ( int i = BootPhases.Length - 1; i >= 0; i-- )
+		{
+			if ( line.Contains( BootPhases[i].Marker, StringComparison.Ordinal ) )
+				return i;
+		}
+
+		return -1;
+	}
+
 	/// <summary>
 	/// Follow the growing Unreal log file, surfacing progress lines as they land. Unreal
 	/// keeps the file open with shared read access and flushes frequently; a short poll
 	/// keeps this cheap. Runs on the caller's sync context (awaited reads + delays), so
 	/// onProgress can touch UI directly.
+	///
+	/// Every emitted message carries the elapsed time, and the current one is re-emitted on a
+	/// <see cref="Heartbeat"/> whenever the log goes quiet - so even the phases that log
+	/// nothing at all (loading a big map, the asset registry scan) visibly tick over.
 	/// </summary>
 	static async Task TailLog( Process proc, string logPath, Action<ExportEvent> onProgress )
 	{
@@ -258,8 +306,34 @@ public static class HeadlessExporter
 			return;
 		}
 
-		while ( !proc.HasExited && !File.Exists( logPath ) )
+		var clock = Stopwatch.StartNew();
+
+		// Latest known state, re-emitted by the heartbeat with a fresh elapsed stamp.
+		int? done = null, total = null;
+		var message = "Starting Unreal";
+		var lastEmit = TimeSpan.MinValue;
+
+		void Emit()
+		{
+			// Total minutes, not the TimeSpan minutes component - an hour-long map export
+			// shouldn't look like it restarted its clock.
+			var elapsed = $"{(int)clock.Elapsed.TotalMinutes}:{clock.Elapsed.Seconds:00}";
+			onProgress( new ExportEvent( done, total, $"{message} ({elapsed})" ) );
+			lastEmit = clock.Elapsed;
+		}
+
+		async Task Tick()
+		{
+			if ( clock.Elapsed - lastEmit >= Heartbeat )
+				Emit();
+
 			await Task.Delay( 250 );
+		}
+
+		Emit();
+
+		while ( !proc.HasExited && !File.Exists( logPath ) )
+			await Tick();
 
 		if ( !File.Exists( logPath ) )
 			return;
@@ -267,9 +341,10 @@ public static class HeadlessExporter
 		using var fs = new FileStream( logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete );
 		using var reader = new StreamReader( fs );
 
-		// UE's own python startup chatters on LogPython too - hold messages back until
+		// UE's own python startup chatters on LogPython too - hold script messages back until
 		// our script announces itself ("=== ue_export: ... ===").
 		var sawScript = false;
+		var bootPhase = -1;
 		var carry = "";
 		while ( true )
 		{
@@ -285,16 +360,39 @@ public static class HeadlessExporter
 					carry = carry[(nl + 1)..];
 
 					var ev = ParseLine( line );
+
+					// Until our script announces itself, Unreal's own boot log is all there
+					// is - track a coarse phase from EVERY line, ours or not, so the wait is
+					// legible. UE's python startup chatters on LogPython as well, so a
+					// LogPython line alone doesn't mean the script is talking yet.
+					if ( !sawScript )
+					{
+						sawScript = ev?.Done is not null
+							|| ev?.Message?.StartsWith( "ue_export", StringComparison.OrdinalIgnoreCase ) == true;
+
+						if ( !sawScript )
+						{
+							var phase = BootPhase( line );
+							if ( phase > bootPhase )
+							{
+								bootPhase = phase;
+								message = BootPhases[phase].Phase;
+								Emit();
+							}
+
+							continue;
+						}
+					}
+
 					if ( ev is null )
 						continue;
 
-					if ( ev.Done is not null )
-						sawScript = true;
-					else if ( !sawScript && ev.Message.StartsWith( "ue_export", StringComparison.OrdinalIgnoreCase ) )
-						sawScript = true;
+					done = ev.Done ?? done;
+					total = ev.Total ?? total;
+					if ( !string.IsNullOrEmpty( ev.Message ) )
+						message = ev.Message;
 
-					if ( sawScript )
-						onProgress( ev );
+					Emit();
 				}
 			}
 			else if ( proc.HasExited )
@@ -302,7 +400,7 @@ public static class HeadlessExporter
 				break;
 			}
 
-			await Task.Delay( 250 );
+			await Tick();
 		}
 	}
 
