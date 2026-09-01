@@ -77,6 +77,73 @@ public static class SceneDebugTools
 		return $"success={result.Success} events={events.Count}\n" + string.Join( "\n", events.TakeLast( 12 ) );
 	}
 
+	/// <summary>
+	/// TEMP: synthetic tail test - fake process + slowly-written log, mirroring Run's async
+	/// shape (pre-await emit, Task.Run hop, TailLog). Records each event's elapsed ms and
+	/// thread id, so a dead heartbeat or an off-main-thread callback is visible directly.
+	/// </summary>
+	/// <summary>TEMP: same tail test but detached - returns immediately, events go to Log.Info with real console timestamps.</summary>
+	[McpTool( "unreal_tail_selftest_detached" )]
+	public static string TailSelfTestDetached()
+	{
+		_ = TailSelfTest( viaLog: true );
+		return "started - read the console in ~15s, filter TAILTEST";
+	}
+
+	[McpTool( "unreal_tail_selftest" )]
+	public static async Task<string> TailSelfTest( bool viaLog = false )
+	{
+		var mainThread = System.Environment.CurrentManagedThreadId;
+		var hadContext = SynchronizationContext.Current is not null;
+		var log = Path.Combine( Path.GetTempPath(), "unrealimporter_tailtest.log" );
+		if ( File.Exists( log ) )
+			File.Delete( log );
+
+		var events = new List<string>();
+		var sw = System.Diagnostics.Stopwatch.StartNew();
+		void On( ExportEvent ev )
+		{
+			var line = $"{sw.ElapsedMilliseconds,6}ms t{System.Environment.CurrentManagedThreadId} {ev.Done}/{ev.Total} {ev.Message}";
+			events.Add( line );
+			if ( viaLog )
+				Log.Info( $"TAILTEST {line}" );
+		}
+
+		On( new ExportEvent( null, null, "pre-await" ) );
+		await Task.Run( () => Thread.Sleep( 300 ) );
+		On( new ExportEvent( null, null, "post-taskrun" ) );
+
+		var psi = new System.Diagnostics.ProcessStartInfo
+		{
+			FileName = "cmd.exe",
+			Arguments = "/c ping -n 13 127.0.0.1 > nul",
+			UseShellExecute = false,
+			CreateNoWindow = true,
+		};
+		using var proc = System.Diagnostics.Process.Start( psi );
+
+		// See HeadlessExporter.Run: Process state blocks the main thread while the child
+		// lives, so the one blocking wait lives on the thread pool.
+		var exitTask = Task.Run( proc.WaitForExit );
+
+		// Burst-and-silence writer: the 5s quiet stretch is where heartbeats must show.
+		_ = Task.Run( async () =>
+		{
+			async Task W( string s ) => await File.AppendAllTextAsync( log, s + "\r\n" );
+			await Task.Delay( 1000 ); await W( "[t][  0]LogInit: booting" );
+			await Task.Delay( 2000 ); await W( "[t][  0]LogAssetRegistry: scan started" );
+			await Task.Delay( 5000 ); await W( "[t][  0]LogPython: === ue_export: 2 selected ===" );
+			await Task.Delay( 1000 ); await W( "[t][  0]LogPython: [1/2] SM_TestA" );
+			await Task.Delay( 1000 ); await W( "[t][  0]LogPython: [2/2] SM_TestB" );
+		} );
+
+		var tail = HeadlessExporter.TailLog( exitTask, log, On );
+		await exitTask;
+		await tail;
+
+		return $"mainThread={mainThread} syncContext={hadContext} events={events.Count}\n" + string.Join( "\n", events );
+	}
+
 	/// <summary>TEMP: open the Unreal Importer window for UI verification.</summary>
 	[McpTool( "unreal_open_import_window" )]
 	public static string OpenImportWindow()

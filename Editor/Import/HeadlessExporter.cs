@@ -140,17 +140,28 @@ public static class HeadlessExporter
 				catch { }
 			} );
 
+			// Process state is POISON on the editor's main thread while the child runs:
+			// measured live, the first Process.HasExited call BLOCKS until the child exits
+			// (7.6s inside one getter call against an 8s child), which froze the editor for
+			// the whole Unreal run and starved every progress update ever written for this
+			// path. So exactly one blocking WaitForExit sits on the thread pool, and
+			// everything else watches that task.
+			var exitTask = Task.Run( proc.WaitForExit );
+
 			// TailLog owns the status line from here - it emits immediately and then keeps a
-			// heartbeat going, so there's no silent gap to fill in.
-			var tail = TailLog( proc, logPath, onProgress );
+			// heartbeat going (with received-file stats from the staging dir), so there's no
+			// silent gap to fill in.
+			var tail = TailLog( exitTask, logPath, onProgress, stagingDir );
 
 			try
 			{
-				await proc.WaitForExitAsync( progressToken );
+				await exitTask.WaitAsync( progressToken );
 			}
 			catch ( OperationCanceledException )
 			{
-				// killOnCancel is stopping Unreal; fall through so the tail loop winds down.
+				// killOnCancel is stopping Unreal; give the exit a moment so ExitCode below
+				// reads a dead process, then let the tail loop wind down.
+				await Task.WhenAny( exitTask, Task.Delay( 5000 ) );
 			}
 
 			await tail;
@@ -293,13 +304,15 @@ public static class HeadlessExporter
 	/// Follow the growing Unreal log file, surfacing progress lines as they land. Unreal
 	/// keeps the file open with shared read access and flushes frequently; a short poll
 	/// keeps this cheap. Runs on the caller's sync context (awaited reads + delays), so
-	/// onProgress can touch UI directly.
+	/// onProgress can touch UI directly. The process is only ever observed through
+	/// exitTask - see the Run body for why touching Process state here would hang.
 	///
-	/// Every emitted message carries the elapsed time, and the current one is re-emitted on a
-	/// <see cref="Heartbeat"/> whenever the log goes quiet - so even the phases that log
-	/// nothing at all (loading a big map, the asset registry scan) visibly tick over.
+	/// Every emitted message carries the elapsed time plus what has landed in the staging
+	/// folder so far, and the current one is re-emitted on a <see cref="Heartbeat"/>
+	/// whenever the log goes quiet - so even the phases that log nothing at all (loading a
+	/// big map, a long texture dump) visibly tick over.
 	/// </summary>
-	static async Task TailLog( Process proc, string logPath, Action<ExportEvent> onProgress )
+	internal static async Task TailLog( Task exitTask, string logPath, Action<ExportEvent> onProgress, string stagingDir = null )
 	{
 		if ( onProgress is null )
 		{
@@ -312,27 +325,36 @@ public static class HeadlessExporter
 		int? done = null, total = null;
 		var message = "Starting Unreal";
 		var lastEmit = TimeSpan.MinValue;
+		string staged = null;
 
 		void Emit()
 		{
 			// Total minutes, not the TimeSpan minutes component - an hour-long map export
 			// shouldn't look like it restarted its clock.
 			var elapsed = $"{(int)clock.Elapsed.TotalMinutes}:{clock.Elapsed.Seconds:00}";
-			onProgress( new ExportEvent( done, total, $"{message} ({elapsed})" ) );
+			var suffix = staged is null ? "" : $" · {staged}";
+			onProgress( new ExportEvent( done, total, $"{message} ({elapsed}){suffix}" ) );
 			lastEmit = clock.Elapsed;
 		}
 
 		async Task Tick()
 		{
 			if ( clock.Elapsed - lastEmit >= Heartbeat )
+			{
+				// What Unreal has written to staging so far - the concrete "it's actually
+				// doing something" signal for the long stretches the log says nothing about.
+				if ( stagingDir is not null )
+					staged = await Task.Run( () => StagingSummary( stagingDir ) ) ?? staged;
+
 				Emit();
+			}
 
 			await Task.Delay( 250 );
 		}
 
 		Emit();
 
-		while ( !proc.HasExited && !File.Exists( logPath ) )
+		while ( !exitTask.IsCompleted && !File.Exists( logPath ) )
 			await Tick();
 
 		if ( !File.Exists( logPath ) )
@@ -395,12 +417,42 @@ public static class HeadlessExporter
 					Emit();
 				}
 			}
-			else if ( proc.HasExited )
+			else if ( exitTask.IsCompleted )
 			{
 				break;
 			}
 
 			await Tick();
+		}
+	}
+
+	/// <summary>
+	/// "N files, X MB received" for the staging folder, or null when nothing has landed
+	/// beyond our own selection file. Runs on the thread pool - staging can grow to
+	/// thousands of files and this walks all of them.
+	/// </summary>
+	static string StagingSummary( string dir )
+	{
+		try
+		{
+			long bytes = 0;
+			int files = 0;
+			foreach ( var f in new DirectoryInfo( dir ).EnumerateFiles( "*", SearchOption.AllDirectories ) )
+			{
+				files++;
+				bytes += f.Length;
+			}
+
+			// _assets.txt and the log are ours, not Unreal's output.
+			if ( files <= 2 )
+				return null;
+
+			var size = bytes >= 1_000_000_000 ? $"{bytes / 1e9:0.0} GB" : $"{bytes / 1e6:0} MB";
+			return $"{files} files, {size} received";
+		}
+		catch
+		{
+			return null;
 		}
 	}
 
