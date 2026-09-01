@@ -19,7 +19,6 @@ namespace Editor.UnrealImporter;
 /// shows the triangle count read straight from the .uasset's embedded asset-registry tags.
 /// Searching flattens the tree to matches.
 ///
-/// TODO: max texture resolution selection
 /// TODO: make async with progress bar
 /// </summary>
 [EditorApp( "Unreal Importer", "move_to_inbox", "Import Unreal / Fab meshes and materials into s&box" )]
