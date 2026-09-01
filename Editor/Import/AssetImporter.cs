@@ -210,6 +210,20 @@ public static class AssetImporter
 
 			var dir = Path.Combine( paths.ModelsDir, PerAssetFolder( gamePath, ownName, perAssetFolderDepth ) );
 			Directory.CreateDirectory( dir );
+
+			// A MAP routes every mesh of the level through here - "self-contained folder per
+			// asset" would clone each shared material into every mesh folder that uses it
+			// (a level shares its trim/wall/floor materials across dozens of meshes; the
+			// firing_range import came out 1.4GB, 42% byte-identical texture clones). The
+			// MAP is the asset here, so its meshes keep their own folders but the materials
+			// and textures go to one shared folder, where the written-vmat cache dedupes them.
+			if ( manifest.Scene is not null )
+			{
+				var shared = Path.Combine( paths.MaterialsDir, "materials" );
+				Directory.CreateDirectory( shared );
+				return (dir, shared, shared);
+			}
+
 			return (dir, dir, dir);
 		}
 
