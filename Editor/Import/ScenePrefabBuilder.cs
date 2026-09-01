@@ -1,16 +1,31 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
-using System.Text.Json;
-using System.Text.Json.Nodes;
+using System.Linq;
+using Sandbox;
 
 namespace Editor.UnrealImporter;
 
+/// <summary>What an imported map becomes on disk.</summary>
+public enum MapOutput
+{
+	/// <summary>A .prefab - drop it into any scene.</summary>
+	Prefab,
+
+	/// <summary>A standalone .scene.</summary>
+	Scene,
+}
+
 /// <summary>
 /// Turns a manifest "scene" section (raw Unreal placements + lights) into an s&amp;box
-/// .prefab: one child GameObject per placement with a ModelRenderer pointing at the
-/// imported vmdl, plus Point/Spot/Directional lights.
+/// .prefab or .scene: one static GameObject per placement with a ModelRenderer and a
+/// static ModelCollider, plus Point/Spot/Directional lights.
+///
+/// The output is built as a REAL temporary Scene through the engine's own object model
+/// (GameObjects, Components) and saved with the engine's serializers - the prefab via
+/// EditorUtility.Prefabs.ConvertGameObjectToPrefab (which keeps the root guid and
+/// refreshes live instances when overwriting), the scene via SceneFile + SaveToDisk
+/// (which preserves a re-imported scene's SceneProperties). No hand-written JSON.
 ///
 /// Coordinate conversion (Unreal cm left-handed X-fwd/Y-right/Z-up -> Source inch
 /// right-handed X-fwd/Y-left/Z-up) mirrors across the XZ plane:
@@ -28,80 +43,150 @@ public static class ScenePrefabBuilder
 	const float UeToInch = 1f / 2.54f;
 
 	/// <summary>
-	/// Write &lt;scene name&gt;.prefab under outputRoot. modelsByGamePath maps the manifest's
-	/// /Game mesh paths to imported vmdl content paths; mirroredByGamePath the variants for
-	/// mirrored (odd-negative-scale) placements. Returns the prefab's absolute path.
+	/// Build &lt;scene name&gt;.prefab or .scene under outputRoot. modelsByGamePath maps the
+	/// manifest's /Game mesh paths to imported vmdl content paths; mirroredByGamePath the
+	/// variants for mirrored (odd-negative-scale) placements. When overwrite is false an
+	/// existing file is left untouched. Returns the written (or kept) file's absolute path.
 	/// </summary>
 	public static string Build( ManifestScene scene, IReadOnlyDictionary<string, string> modelsByGamePath, string outputRoot, List<string> warnings,
-		IReadOnlyDictionary<string, string> mirroredByGamePath = null, float lightScale = 1f )
+		IReadOnlyDictionary<string, string> mirroredByGamePath = null, float lightScale = 1f, MapOutput output = MapOutput.Prefab, bool overwrite = true )
 	{
-		var children = new JsonArray();
+		var name = Sanitize( scene.Name );
+		var path = Path.Combine( outputRoot, name + (output == MapOutput.Scene ? ".scene" : ".prefab") );
+
+		if ( !overwrite && File.Exists( path ) )
+		{
+			warnings.Add( $"scene: {Path.GetFileName( path )} already exists and map overwrite is off - kept as-is." );
+			return path;
+		}
+
 		var missingMeshes = new HashSet<string>();
 		var missingMirrors = new HashSet<string>();
 
-		foreach ( var p in scene.Placements ?? new() )
+		// A throwaway scene holds the real object graph while we build and serialize it.
+		var buildScene = new Scene();
+		try
 		{
-			if ( string.IsNullOrEmpty( p.Mesh ) || !modelsByGamePath.TryGetValue( p.Mesh, out var vmdl ) )
+			using ( buildScene.Push() )
 			{
-				if ( p.Mesh is not null )
-					missingMeshes.Add( p.Mesh );
-				continue;
-			}
+				// Prefabs hang everything off one root; a scene's placements sit at top level.
+				GameObject root = null;
+				if ( output == MapOutput.Prefab )
+				{
+					root = buildScene.CreateObject();
+					root.Name = name;
+					root.Flags |= GameObjectFlags.Static;
+				}
 
-			// True mirrors (odd negative axes) swap to the mirrored model variant.
-			if ( p.Scale is { Length: >= 3 } && NegativeCount( p.Scale ) % 2 == 1 )
-			{
-				if ( mirroredByGamePath is not null && mirroredByGamePath.TryGetValue( p.Mesh, out var mirrored ) )
-					vmdl = mirrored;
+				foreach ( var p in scene.Placements ?? new() )
+				{
+					if ( string.IsNullOrEmpty( p.Mesh ) || !modelsByGamePath.TryGetValue( p.Mesh, out var vmdl ) )
+					{
+						if ( p.Mesh is not null )
+							missingMeshes.Add( p.Mesh );
+						continue;
+					}
+
+					// True mirrors (odd negative axes) swap to the mirrored model variant.
+					if ( p.Scale is { Length: >= 3 } && NegativeCount( p.Scale ) % 2 == 1 )
+					{
+						if ( mirroredByGamePath is not null && mirroredByGamePath.TryGetValue( p.Mesh, out var mirrored ) )
+							vmdl = mirrored;
+						else
+							missingMirrors.Add( p.Mesh );
+					}
+
+					var model = Model.Load( vmdl );
+					if ( model is null || model.IsError )
+					{
+						missingMeshes.Add( p.Mesh );
+						continue;
+					}
+
+					var go = CreateObject( buildScene, root, p.Name, p.Pos, p.Rot, p.Scale, isMesh: true );
+
+					var renderer = go.Components.Create<ModelRenderer>();
+					renderer.Model = model;
+
+					// Imported maps never move - static collision plus the Static flag lets
+					// physics, navmesh and cached shadow maps treat them as immovable.
+					var collider = go.Components.Create<ModelCollider>();
+					collider.Model = model;
+					collider.Static = true;
+				}
+
+				foreach ( var l in scene.Lights ?? new() )
+					CreateLight( buildScene, root, l, lightScale );
+
+				foreach ( var m in missingMirrors )
+					warnings.Add( $"scene: no mirrored model for {m}, its flipped placements will render inside-out." );
+
+				foreach ( var m in missingMeshes )
+					warnings.Add( $"scene: no imported model for {m}, its placements were skipped." );
+
+				if ( output == MapOutput.Prefab )
+				{
+					// Keeps the root guid when overwriting, so scene instances of the prefab
+					// stay linked and refresh in every open editor session.
+					if ( EditorUtility.Prefabs.ConvertGameObjectToPrefab( root, path ) is null )
+						warnings.Add( $"scene: failed to write {Path.GetFileName( path )} - see console." );
+				}
 				else
-					missingMirrors.Add( p.Mesh );
+				{
+					SaveSceneFile( buildScene, path, warnings );
+				}
 			}
-
-			var go = GameObjectNode( p.Name, p.Pos, p.Rot, p.Scale, isMesh: true );
-			go["Components"] = new JsonArray( ComponentNode( "Sandbox.ModelRenderer", new()
-			{
-				["Model"] = vmdl,
-				["Tint"] = "1,1,1,1",
-				["RenderType"] = "On",
-			} ) );
-			children.Add( go );
+		}
+		finally
+		{
+			buildScene.Destroy();
 		}
 
-		foreach ( var m in missingMirrors )
-			warnings.Add( $"scene: no mirrored model for {m}, its flipped placements will render inside-out." );
-
-		foreach ( var l in scene.Lights ?? new() )
-		{
-			var node = LightNode( l, lightScale );
-			if ( node is not null )
-				children.Add( node );
-		}
-
-		foreach ( var m in missingMeshes )
-			warnings.Add( $"scene: no imported model for {m}, its placements were skipped." );
-
-		var root = GameObjectNode( Sanitize( scene.Name ), null, null, null );
-		root["Children"] = children;
-
-		var prefab = new JsonObject
-		{
-			["RootObject"] = root,
-			["ResourceVersion"] = 2,
-			["ShowInMenu"] = false,
-			["MenuPath"] = null,
-			["MenuIcon"] = null,
-			["DontBreakAsTemplate"] = false,
-			["__references"] = new JsonArray(),
-			["__version"] = 2,
-		};
-
-		var path = Path.Combine( outputRoot, Sanitize( scene.Name ) + ".prefab" );
-		File.WriteAllText( path, prefab.ToJsonString( new JsonSerializerOptions { WriteIndented = true } ) );
 		return path;
 	}
 
-	static JsonObject GameObjectNode( string name, float[] uePos, float[] ueRot, float[] ueScale, bool isMesh = false )
+	/// <summary>
+	/// Save the build scene's objects as a .scene through the asset system. A re-import
+	/// updates the EXISTING SceneFile resource - its id, SceneProperties (navmesh setup
+	/// and the like) and any user tuning outside GameObjects survive.
+	/// </summary>
+	static void SaveSceneFile( Scene buildScene, string path, List<string> warnings )
 	{
+		var asset = global::Editor.AssetSystem.FindByPath( path ) ?? global::Editor.AssetSystem.CreateResource( "scene", path );
+		if ( asset is null )
+		{
+			warnings.Add( $"scene: could not create {Path.GetFileName( path )} - see console." );
+			return;
+		}
+
+		if ( !asset.TryLoadResource<SceneFile>( out var file ) || file is null )
+			file = new SceneFile { Id = Guid.NewGuid() };
+
+		if ( file.Id == Guid.Empty )
+			file.Id = Guid.NewGuid();
+
+		file.GameObjects = buildScene.Children
+			.Select( c => c.Serialize() )
+			.Where( j => j is not null )
+			.ToArray();
+
+		if ( !asset.SaveToDisk( file ) )
+			warnings.Add( $"scene: failed to save {Path.GetFileName( path )} - see console." );
+	}
+
+	/// <summary>
+	/// A static GameObject at the converted Unreal transform, parented under root (or the
+	/// scene itself when root is null).
+	/// </summary>
+	static GameObject CreateObject( Scene scene, GameObject root, string name, float[] uePos, float[] ueRot, float[] ueScale, bool isMesh )
+	{
+		var go = scene.CreateObject();
+		if ( root is not null )
+			go.Parent = root;
+
+		go.Name = string.IsNullOrEmpty( name ) ? "unnamed" : name;
+		go.Flags |= GameObjectFlags.Static;
+
 		var scale = ueScale ?? new float[] { 1, 1, 1 };
 		if ( isMesh && scale.Length >= 3 )
 			scale = new[] { scale[1], scale[0], scale[2] };   // mesh local axes are swapped
@@ -109,17 +194,48 @@ public static class ScenePrefabBuilder
 		var rot = ConvertRotation( ueRot, isMesh );
 		(rot, scale) = ResolveNegativeScale( rot, scale );
 
-		return new JsonObject
+		var pos = ConvertPosition( uePos );
+		go.LocalPosition = new Vector3( pos[0], pos[1], pos[2] );
+		go.LocalRotation = new Rotation( rot[0], rot[1], rot[2], rot[3] );
+		go.LocalScale = new Vector3( scale[0], scale[1], scale.Length > 2 ? scale[2] : 1f );
+
+		return go;
+	}
+
+	static void CreateLight( Scene scene, GameObject root, ManifestLight l, float lightScale )
+	{
+		var go = CreateObject( scene, root, l.Name ?? l.Type, l.Pos, l.Rot, null, isMesh: false );
+		var color = LightColor( l, lightScale );
+
+		switch ( l.Type )
 		{
-			["__guid"] = Guid.NewGuid().ToString(),
-			["__version"] = 2,
-			["Flags"] = 0,
-			["Name"] = string.IsNullOrEmpty( name ) ? "unnamed" : name,
-			["Position"] = Vec3( ConvertPosition( uePos ) ),
-			["Rotation"] = Quat( rot ),
-			["Scale"] = Vec3( scale ),
-			["Enabled"] = true,
-		};
+			case "point":
+			{
+				var light = go.Components.Create<PointLight>();
+				light.LightColor = color;
+				light.Radius = Round( (l.Radius ?? 1000f) * UeToInch );
+				break;
+			}
+			case "spot":
+			{
+				var light = go.Components.Create<SpotLight>();
+				light.LightColor = color;
+				light.Radius = Round( (l.Radius ?? 1000f) * UeToInch );
+				light.ConeInner = Round( l.InnerCone ?? 30f );
+				light.ConeOuter = Round( l.OuterCone ?? 45f );
+				break;
+			}
+			case "directional":
+			{
+				var light = go.Components.Create<DirectionalLight>();
+				light.LightColor = color;
+				light.Shadows = true;
+				break;
+			}
+			default:
+				go.Destroy();
+				break;
+		}
 	}
 
 	static int NegativeCount( float[] s ) => (s[0] < 0 ? 1 : 0) + (s[1] < 0 ? 1 : 0) + (s[2] < 0 ? 1 : 0);
@@ -129,7 +245,7 @@ public static class ScenePrefabBuilder
 
 	/// <summary>
 	/// s&amp;box doesn't flip triangle winding for negative GameObject scale, so negative axes
-	/// must not reach the prefab. diag(-a,-b,c) == rot180_z * diag(a,b,c): an EVEN number of
+	/// must not reach the output. diag(-a,-b,c) == rot180_z * diag(a,b,c): an EVEN number of
 	/// negative axes folds into a 180° local rotation (about the remaining positive axis).
 	/// An ODD count is a true mirror, served by the model's mirrored variant M = diag(-1,1,1)
 	/// (ScaleAndMirror across local X). The sign pattern factors as sign = M * Q with Q a
@@ -164,53 +280,6 @@ public static class ScenePrefabBuilder
 			rot = MulQuat( rot, Rot180[axis] );
 
 		return (rot, new[] { Math.Abs( scale[0] ), Math.Abs( scale[1] ), Math.Abs( scale[2] ) });
-	}
-
-	static JsonObject ComponentNode( string type, JsonObject properties )
-	{
-		var node = new JsonObject
-		{
-			["__type"] = type,
-			["__guid"] = Guid.NewGuid().ToString(),
-			["__enabled"] = true,
-			["Flags"] = 0,
-		};
-		foreach ( var kv in properties )
-			node[kv.Key] = kv.Value?.DeepClone();
-
-		return node;
-	}
-
-	static JsonObject LightNode( ManifestLight l, float lightScale )
-	{
-		var (type, props) = l.Type switch
-		{
-			"point" => ("Sandbox.PointLight", new JsonObject
-			{
-				["LightColor"] = ColorStr( l, lightScale ),
-				["Radius"] = Round( (l.Radius ?? 1000f) * UeToInch ),
-			}),
-			"spot" => ("Sandbox.SpotLight", new JsonObject
-			{
-				["LightColor"] = ColorStr( l, lightScale ),
-				["Radius"] = Round( (l.Radius ?? 1000f) * UeToInch ),
-				["ConeInner"] = Round( l.InnerCone ?? 30f ),
-				["ConeOuter"] = Round( l.OuterCone ?? 45f ),
-			}),
-			"directional" => ("Sandbox.DirectionalLight", new JsonObject
-			{
-				["LightColor"] = ColorStr( l, lightScale ),
-				["Shadows"] = true,
-			}),
-			_ => (null, null),
-		};
-
-		if ( type is null )
-			return null;
-
-		var go = GameObjectNode( l.Name ?? l.Type, l.Pos, l.Rot, null );
-		go["Components"] = new JsonArray( ComponentNode( type, props ) );
-		return go;
 	}
 
 	static float[] ConvertPosition( float[] p )
@@ -270,7 +339,7 @@ public static class ScenePrefabBuilder
 	/// unit-dependent - comparing them without units is what made imports blinding.
 	/// sqrt compresses the huge dynamic range of authored UE values.
 	/// </summary>
-	static string ColorStr( ManifestLight l, float lightScale )
+	static Color LightColor( ManifestLight l, float lightScale )
 	{
 		var c = l.Color is { Length: >= 3 } ? l.Color : new float[] { 1, 1, 1 };
 
@@ -288,13 +357,10 @@ public static class ScenePrefabBuilder
 
 		brightness = Math.Clamp( brightness * lightScale, 0.02f, 4f );
 
-		return $"{F( c[0] * brightness )},{F( c[1] * brightness )},{F( c[2] * brightness )},1";
+		return new Color( c[0] * brightness, c[1] * brightness, c[2] * brightness, 1f );
 	}
 
-	static string Vec3( float[] v ) => $"{F( v[0] )},{F( v[1] )},{F( v[2] )}";
-	static string Quat( float[] q ) => $"{F( q[0] )},{F( q[1] )},{F( q[2] )},{F( q[3] )}";
 	static float Round( float v ) => (float)Math.Round( v, 3 );
-	static string F( float v ) => v.ToString( "0.######", CultureInfo.InvariantCulture );
 
 	static string Sanitize( string s )
 	{

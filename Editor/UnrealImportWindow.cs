@@ -500,6 +500,10 @@ public class UnrealImportWindow : Widget
 	ComboBox perAssetFolderCombo;
 	Label perAssetFolderLabel;
 	ComboBox maxTextureSizeCombo;
+	ComboBox mapOutputCombo;
+	Checkbox overwriteModelsCheckbox;
+	Checkbox overwriteMaterialsCheckbox;
+	Checkbox overwriteMapCheckbox;
 
 	/// <summary>Combo item order - the layout row adds items in exactly this order.</summary>
 	static readonly ImportLayout[] LayoutOrder = { ImportLayout.Grouped, ImportLayout.Flat, ImportLayout.ClassicSource, ImportLayout.PerAsset };
@@ -522,6 +526,17 @@ public class UnrealImportWindow : Widget
 	int MaxTextureSize => maxTextureSizeCombo is null
 		? 0
 		: MaxTextureSizeOrder[Math.Clamp( maxTextureSizeCombo.CurrentIndex, 0, MaxTextureSizeOrder.Length - 1 )];
+
+	/// <summary>Combo item order - the map output row adds items in exactly this order.</summary>
+	static readonly MapOutput[] MapOutputOrder = { MapOutput.Prefab, MapOutput.Scene };
+
+	MapOutput SelectedMapOutput => mapOutputCombo is null
+		? MapOutput.Prefab
+		: MapOutputOrder[Math.Clamp( mapOutputCombo.CurrentIndex, 0, MapOutputOrder.Length - 1 )];
+
+	bool OverwriteModels => overwriteModelsCheckbox?.Value ?? true;
+	bool OverwriteMaterials => overwriteMaterialsCheckbox?.Value ?? true;
+	bool OverwriteMap => overwriteMapCheckbox?.Value ?? true;
 
 	string Subfolder() => subfolderEdit?.Text ?? "";
 
@@ -783,6 +798,58 @@ public class UnrealImportWindow : Widget
 				ToolTip = "Textures bigger than this are resampled down on the longest edge, keeping their aspect ratio. Never upscales.",
 			}, xSpan: 3 );
 
+			// Row 6: what a map import produces.
+			grid.AddCell( 0, 6, new Label( "Map output", this ) { FixedWidth = LabelWidth } );
+
+			mapOutputCombo = new ComboBox( this ) { MinimumWidth = 180 };
+			mapOutputCombo.AddItem( "Prefab (.prefab)", icon: "dataset",
+				description: "The map's layout as a prefab, to drop into any scene" );
+			mapOutputCombo.AddItem( "Scene (.scene)", icon: "public",
+				description: "A standalone scene. Re-importing keeps the scene's own settings (navmesh etc)" );
+
+			mapOutputCombo.CurrentIndex = Math.Clamp(
+				EditorCookie.Get( "unreal_import_map_output", 0 ), 0, MapOutputOrder.Length - 1 );
+			mapOutputCombo.ItemChanged += () => EditorCookie.Set( "unreal_import_map_output", mapOutputCombo.CurrentIndex );
+			grid.AddCell( 1, 6, mapOutputCombo.StyleInput() );
+
+			grid.AddCell( 2, 6, new Label( "Placements get static colliders", this )
+			{
+				Color = Theme.TextControl.WithAlpha( 0.5f ),
+				ToolTip = "Every placed model is marked Static (cached shadows, navmesh) and gets a static ModelCollider using the model's physics hulls.",
+			}, xSpan: 3 );
+
+			// Row 7: re-import behaviour - untick a category to keep what's already on disk
+			// (hand-tuned materials, an already-imported model set, an edited map).
+			grid.AddCell( 0, 7, new Label( "Overwrite existing", this )
+			{
+				FixedWidth = LabelWidth,
+				ToolTip = "What a re-import may replace. Unticked categories keep their existing files; anything not on disk yet is still created.",
+			} );
+
+			overwriteModelsCheckbox = new Checkbox( "Models", this )
+			{
+				Value = EditorCookie.Get( "unreal_import_overwrite_models", true ),
+				ToolTip = "Untick to keep existing fbx/vmdl files - only new meshes are written.",
+			};
+			overwriteModelsCheckbox.Toggled = () => EditorCookie.Set( "unreal_import_overwrite_models", overwriteModelsCheckbox.Value );
+			grid.AddCell( 1, 7, overwriteModelsCheckbox );
+
+			overwriteMaterialsCheckbox = new Checkbox( "Materials", this )
+			{
+				Value = EditorCookie.Get( "unreal_import_overwrite_materials", true ),
+				ToolTip = "Untick to keep existing vmat/tmat/decal files and their textures - hand tuning survives a re-import.",
+			};
+			overwriteMaterialsCheckbox.Toggled = () => EditorCookie.Set( "unreal_import_overwrite_materials", overwriteMaterialsCheckbox.Value );
+			grid.AddCell( 2, 7, overwriteMaterialsCheckbox );
+
+			overwriteMapCheckbox = new Checkbox( "Map prefab/scene", this )
+			{
+				Value = EditorCookie.Get( "unreal_import_overwrite_map", true ),
+				ToolTip = "Untick to keep an existing map prefab or scene untouched on re-import.",
+			};
+			overwriteMapCheckbox.Toggled = () => EditorCookie.Set( "unreal_import_overwrite_map", overwriteMapCheckbox.Value );
+			grid.AddCell( 3, 7, overwriteMapCheckbox, xSpan: 2 );
+
 			// Only the field columns absorb extra width; the label columns stay tight.
 			grid.SetColumnStretch( 0, 3, 0, 2, 0 );
 
@@ -807,7 +874,7 @@ public class UnrealImportWindow : Widget
 
 		Width = 640;
 		MinimumWidth = 480;
-		Height = 680;
+		Height = 760;
 
 		Show();
 		Focus();
@@ -1317,9 +1384,22 @@ public class UnrealImportWindow : Widget
 	/// <summary>Double-clicking a map row lands here - confirm before kicking a long export.</summary>
 	void DoImportMap( MapEntry map )
 	{
+		var what = SelectedMapOutput == MapOutput.Scene ? "a scene" : "a prefab";
 		EditorUtility.DisplayDialog( "Import map?",
-			$"Import {map.Display}?\n\nThis exports every mesh the level uses and builds a prefab of its layout. It can take a while.",
+			$"Import {map.Display}?\n\nThis exports every mesh the level uses and builds {what} of its layout. It can take a while.",
 			"Cancel", "Import", () => _ = RunImportMap( map ), "🌍" );
+	}
+
+	/// <summary>" (N kept)" suffix for the summary dialog when overwrite toggles skipped files.</summary>
+	static string SkippedNote( ImportSummary summary )
+	{
+		var parts = new List<string>();
+		if ( summary.SkippedModels > 0 )
+			parts.Add( $"{summary.SkippedModels} existing model(s)" );
+		if ( summary.SkippedMaterials > 0 )
+			parts.Add( $"{summary.SkippedMaterials} existing material(s)" );
+
+		return parts.Count == 0 ? "" : $"\nKept untouched: {string.Join( ", ", parts )}.";
 	}
 
 	async Task RunImportMap( MapEntry map )
@@ -1360,9 +1440,13 @@ public class UnrealImportWindow : Widget
 				materialOutput: SelectedMaterialOutput,
 				perAssetFolderDepth: PerAssetFolderDepth,
 				maxTextureSize: MaxTextureSize,
+				overwriteModels: OverwriteModels,
+				overwriteMaterials: OverwriteMaterials,
+				overwriteMap: OverwriteMap,
+				mapOutput: SelectedMapOutput,
 				onProgress: ( done, total, name ) => ApplyProgress( progress, new ExportEvent( done, total, $"Importing {name}" ) ) );
 
-			var msg = $"Imported {summary.Models} model(s), {summary.Materials} material(s), {summary.Textures} texture(s).\n" +
+			var msg = $"Imported {summary.Models} model(s), {summary.Materials} material(s), {summary.Textures} texture(s).{SkippedNote( summary )}\n" +
 				$"{summary.Placements} placement(s) written to:\n{summary.PrefabPath}";
 			if ( summary.Warnings.Count > 0 )
 				msg += "\n\nWarnings:\n - " + string.Join( "\n - ", summary.Warnings.Take( 10 ) );
@@ -1426,9 +1510,11 @@ public class UnrealImportWindow : Widget
 				materialOutput: SelectedMaterialOutput,
 				perAssetFolderDepth: PerAssetFolderDepth,
 				maxTextureSize: MaxTextureSize,
+				overwriteModels: OverwriteModels,
+				overwriteMaterials: OverwriteMaterials,
 				onProgress: ( done, total, name ) => ApplyProgress( progress, new ExportEvent( done, total, $"Importing {name}" ) ) );
 
-			var msg = $"Imported {summary.Models} model(s), {summary.Materials} material(s), {summary.Textures} texture(s).\n\n" +
+			var msg = $"Imported {summary.Models} model(s), {summary.Materials} material(s), {summary.Textures} texture(s).{SkippedNote( summary )}\n\n" +
 				$"Output:\n{summary.OutputDir}";
 			if ( summary.Warnings.Count > 0 )
 				msg += "\n\nWarnings:\n - " + string.Join( "\n - ", summary.Warnings.Take( 10 ) );

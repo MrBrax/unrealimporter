@@ -14,6 +14,11 @@ public class ImportSummary
 	public int Models;
 	public int Materials;
 	public int Textures;
+
+	/// <summary>Existing files kept because their overwrite toggle was off.</summary>
+	public int SkippedModels;
+	public int SkippedMaterials;
+
 	public string OutputDir;
 	public List<string> Warnings = new();
 
@@ -68,6 +73,7 @@ public class ImportPaths
 	public string MaterialsDir;
 	public string TexturesDir;
 	public string PrefabDir;
+	public string ScenesDir;
 
 	/// <summary>What to show the user as "where it went".</summary>
 	public string Display;
@@ -94,6 +100,7 @@ public static class AssetImporter
 					MaterialsDir = outputRoot,
 					TexturesDir = outputRoot,
 					PrefabDir = outputRoot,
+					ScenesDir = outputRoot,
 					Display = outputRoot,
 				};
 
@@ -105,6 +112,7 @@ public static class AssetImporter
 					MaterialsDir = outputRoot,
 					TexturesDir = outputRoot,
 					PrefabDir = outputRoot,
+					ScenesDir = outputRoot,
 					Display = Path.Combine( outputRoot, "<asset>" ),
 				};
 
@@ -126,6 +134,7 @@ public static class AssetImporter
 					MaterialsDir = materials,
 					TexturesDir = materials,
 					PrefabDir = Under( "prefabs" ),
+					ScenesDir = Under( "scenes" ),
 					Display = $"{models}\n{materials}",
 				};
 			}
@@ -137,6 +146,7 @@ public static class AssetImporter
 					MaterialsDir = Path.Combine( outputRoot, "materials" ),
 					TexturesDir = Path.Combine( outputRoot, "textures" ),
 					PrefabDir = outputRoot,
+					ScenesDir = outputRoot,
 					Display = outputRoot,
 				};
 		}
@@ -172,7 +182,11 @@ public static class AssetImporter
 	/// folders up (.../Fine_American_Road_sjfnbeaa/Medium/MI_sjfnbeaa), so 2 gives a readable folder.
 	/// </param>
 	/// <param name="maxTextureSize">Cap every written texture's longest edge, downscaling bigger sources (0 = keep as-is).</param>
-	public static async Task<ImportSummary> Import( ImportManifest manifest, string stagingDir, string outputRoot, CancellationToken progressToken, ImportLayout layout = ImportLayout.Grouped, string subfolder = null, Action<int, int, string> onProgress = null, bool generateLods = true, float lightScale = 1f, MaterialOutput materialOutput = MaterialOutput.Material, int perAssetFolderDepth = 0, int maxTextureSize = 0 )
+	/// <param name="overwriteModels">When false, a mesh whose vmdl already exists is left untouched (fbx, vmdl and mirror variant).</param>
+	/// <param name="overwriteMaterials">When false, a material whose vmat/tmat/decal already exists keeps its file and textures.</param>
+	/// <param name="overwriteMap">When false, an existing map prefab/scene is left untouched.</param>
+	/// <param name="mapOutput">Whether a map import produces a .prefab or a standalone .scene.</param>
+	public static async Task<ImportSummary> Import( ImportManifest manifest, string stagingDir, string outputRoot, CancellationToken progressToken, ImportLayout layout = ImportLayout.Grouped, string subfolder = null, Action<int, int, string> onProgress = null, bool generateLods = true, float lightScale = 1f, MaterialOutput materialOutput = MaterialOutput.Material, int perAssetFolderDepth = 0, int maxTextureSize = 0, bool overwriteModels = true, bool overwriteMaterials = true, bool overwriteMap = true, MapOutput mapOutput = MapOutput.Prefab )
 	{
 		var assetsDir = FindAssetsDir( outputRoot ) ?? Sandbox.Project.Current?.GetAssetsPath();
 		if ( string.IsNullOrEmpty( assetsDir ) )
@@ -247,6 +261,29 @@ public static class AssetImporter
 			var modelName = Sanitize( asset.Asset );
 			var (modelsDir, materialsDir, texturesDir) = DirsFor( modelName, asset.GamePath );
 			var fbxDst = Path.Combine( modelsDir, modelName + ".fbx" );
+			var vmdlPath = Path.Combine( modelsDir, modelName + ".vmdl" );
+			var mirrorPath = Path.Combine( modelsDir, modelName + "_mirror.vmdl" );
+
+			// Model overwrite off + the vmdl already there: keep the existing model but still
+			// run its materials through (their own toggle decides), and register the paths so
+			// a map re-import can place it.
+			if ( !overwriteModels && File.Exists( vmdlPath ) )
+			{
+				foreach ( var mat in asset.Materials )
+					await WriteVmat( mat, MaterialBaseName( mat ), stagingDir, assetsDir, materialsDir, texturesDir, writtenVmats, summary, progressToken, maxTextureSize, overwriteMaterials );
+
+				summary.SkippedModels++;
+
+				if ( !string.IsNullOrEmpty( asset.GamePath ) )
+				{
+					modelsByGamePath[asset.GamePath] = ToContentPath( assetsDir, vmdlPath );
+					if ( needsMirror.Contains( asset.GamePath ) && File.Exists( mirrorPath ) )
+						mirroredByGamePath[asset.GamePath] = ToContentPath( assetsDir, mirrorPath );
+				}
+
+				continue;
+			}
+
 			File.Copy( fbxSrc, fbxDst, overwrite: true );
 
 			// Build per-slot remaps, writing vmats + textures as needed.
@@ -266,7 +303,7 @@ public static class AssetImporter
 				// which ends up unused). So the remap must key off the material name.
 				var remapKey = !string.IsNullOrEmpty( mat.Material ) ? mat.Material : mat.Slot;
 
-				var vmatContent = await WriteVmat( mat, baseName, stagingDir, assetsDir, materialsDir, texturesDir, writtenVmats, summary, progressToken, maxTextureSize );
+				var vmatContent = await WriteVmat( mat, baseName, stagingDir, assetsDir, materialsDir, texturesDir, writtenVmats, summary, progressToken, maxTextureSize, overwriteMaterials );
 				remaps.Add( (remapKey, vmatContent) );
 			}
 
@@ -283,7 +320,6 @@ public static class AssetImporter
 			// geometry (dense foliage cards -> "Inconsistent hull geometry"), so fall back
 			// to a single hull, then to no collision, until the model compiles.
 			var fbxContent = ToContentPath( assetsDir, fbxDst );
-			var vmdlPath = Path.Combine( modelsDir, modelName + ".vmdl" );
 			var scale = asset.ImportScale <= 0 ? 0.3937f : asset.ImportScale;
 			string usedHullMode = null;
 
@@ -319,7 +355,6 @@ public static class AssetImporter
 			// mirror the placement actually wants.
 			if ( asset.GamePath is not null && needsMirror.Contains( asset.GamePath ) )
 			{
-				var mirrorPath = Path.Combine( modelsDir, modelName + "_mirror.vmdl" );
 				await File.WriteAllTextAsync( mirrorPath, Kv3Writer.VmdlText( fbxContent, scale, remaps, usedHullMode ?? "HullPerElement", mirror: true, lods: generateLods ), progressToken );
 
 				var mirrorAsset = global::Editor.AssetSystem.RegisterFile( mirrorPath );
@@ -355,15 +390,15 @@ public static class AssetImporter
 			string written;
 			if ( materialOutput == MaterialOutput.Terrain )
 			{
-				written = WriteTerrainMaterial( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary, maxTextureSize );
+				written = WriteTerrainMaterial( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary, maxTextureSize, overwriteMaterials );
 			}
 			else if ( materialOutput == MaterialOutput.Decal )
 			{
-				written = WriteDecal( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary, maxTextureSize );
+				written = WriteDecal( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary, maxTextureSize, overwriteMaterials );
 			}
 			else
 			{
-				written = await WriteVmat( mat, baseName, stagingDir, assetsDir, matDir, texDir, writtenVmats, summary, progressToken, maxTextureSize );
+				written = await WriteVmat( mat, baseName, stagingDir, assetsDir, matDir, texDir, writtenVmats, summary, progressToken, maxTextureSize, overwriteMaterials );
 
 				// A vmat is just a file we wrote - nothing compiles it for us here (a model
 				// would have pulled it in), so register it or it won't show in the asset
@@ -375,14 +410,16 @@ public static class AssetImporter
 			Log.Info( $"Imported material {name} -> {written}" );
 		}
 
-		// Scene mode: turn the level's placements + lights into a prefab next to the models.
+		// Scene mode: turn the level's placements + lights into a prefab or scene next to the models.
 		if ( manifest.Scene is not null )
 		{
 			if ( manifest.Scene.Warnings is { Count: > 0 } )
 				summary.Warnings.AddRange( manifest.Scene.Warnings );
 
-			Directory.CreateDirectory( paths.PrefabDir );
-			summary.PrefabPath = ScenePrefabBuilder.Build( manifest.Scene, modelsByGamePath, paths.PrefabDir, summary.Warnings, mirroredByGamePath );
+			var mapDir = mapOutput == MapOutput.Scene ? paths.ScenesDir : paths.PrefabDir;
+			Directory.CreateDirectory( mapDir );
+			summary.PrefabPath = ScenePrefabBuilder.Build( manifest.Scene, modelsByGamePath, mapDir, summary.Warnings, mirroredByGamePath,
+				lightScale: lightScale, output: mapOutput, overwrite: overwriteMap );
 			summary.Placements = manifest.Scene.Placements?.Count ?? 0;
 		}
 
@@ -394,11 +431,23 @@ public static class AssetImporter
 	/// Returns the vmat's content path. Shared by mesh slots and standalone material imports.
 	/// </summary>
 	static async Task<string> WriteVmat( ManifestMaterial mat, string baseName, string stagingDir, string assetsDir,
-		string materialsDir, string texturesDir, Dictionary<string, string> writtenVmats, ImportSummary summary, CancellationToken token, int maxTextureSize = 0 )
+		string materialsDir, string texturesDir, Dictionary<string, string> writtenVmats, ImportSummary summary, CancellationToken token, int maxTextureSize = 0, bool overwrite = true )
 	{
 		var cacheKey = $"{materialsDir}|{baseName}";
 		if ( writtenVmats.TryGetValue( cacheKey, out var existing ) )
 			return existing;
+
+		var existingVmatPath = Path.Combine( materialsDir, baseName + ".vmat" );
+
+		// Overwrite off + the vmat already there: keep the file and its textures (a re-import
+		// would stomp any hand tuning), but still hand back its path for remaps/placements.
+		if ( !overwrite && File.Exists( existingVmatPath ) )
+		{
+			summary.SkippedMaterials++;
+			var kept = ToContentPath( assetsDir, existingVmatPath );
+			writtenVmats[cacheKey] = kept;
+			return kept;
+		}
 
 		var emissive = EmissiveParams( mat );
 		var alphaRole = AlphaRoleFor( mat, emissive is not null );
@@ -447,8 +496,15 @@ public static class AssetImporter
 	/// metallic texture has nowhere to go and is reported rather than silently dropped.
 	/// </summary>
 	static string WriteTerrainMaterial( ManifestMaterial mat, string baseName, string stagingDir, string assetsDir,
-		string materialsDir, string texturesDir, ImportSummary summary, int maxTextureSize = 0 )
+		string materialsDir, string texturesDir, ImportSummary summary, int maxTextureSize = 0, bool overwrite = true )
 	{
+		var tmatPath = Path.Combine( materialsDir, baseName + ".tmat" );
+		if ( !overwrite && File.Exists( tmatPath ) )
+		{
+			summary.SkippedMaterials++;
+			return ToContentPath( assetsDir, tmatPath );
+		}
+
 		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, AlphaRole.Ignore, packRmo: false, wantHeight: true, maxTextureSize: maxTextureSize );
 		summary.Textures += CountTextures( tex );
 
@@ -482,8 +538,15 @@ public static class AssetImporter
 	/// material makes a decal that covers its whole quad.
 	/// </summary>
 	static string WriteDecal( ManifestMaterial mat, string baseName, string stagingDir, string assetsDir,
-		string materialsDir, string texturesDir, ImportSummary summary, int maxTextureSize = 0 )
+		string materialsDir, string texturesDir, ImportSummary summary, int maxTextureSize = 0, bool overwrite = true )
 	{
+		var decalPath = Path.Combine( materialsDir, baseName + ".decal" );
+		if ( !overwrite && File.Exists( decalPath ) )
+		{
+			summary.SkippedMaterials++;
+			return ToContentPath( assetsDir, decalPath );
+		}
+
 		// Keep the albedo's alpha as the decal mask whatever the Unreal blend mode says.
 		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, AlphaRole.Ignore, packRmo: true, wantHeight: true, maxTextureSize: maxTextureSize );
 		summary.Textures += CountTextures( tex );
