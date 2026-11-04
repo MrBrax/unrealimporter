@@ -72,7 +72,7 @@ public static class TextureProcessor
 		{
 			using var opacity = Load( stagingDir, mat.Opacity, maxTextureSize );
 			if ( opacity is not null )
-				result.Alpha = Save( ExtractChannel( opacity, DominantChannel( opacity, includeAlpha: true ) ), outputTextureDir, baseName, "alpha", dispose: true );
+				result.Alpha = SaveChannel( opacity, DominantChannel( opacity, includeAlpha: true ), outputTextureDir, baseName, "alpha" );
 		}
 
 		// --- Color (+ alpha) ---
@@ -89,10 +89,12 @@ public static class TextureProcessor
 
 				if ( result.Alpha is null && !alb.IsOpaque() && alphaRole != AlphaRole.Ignore )
 				{
+					using var alpha = ExtractAlpha( alb );
+
 					if ( alphaRole == AlphaRole.SelfIllum )
-						result.SelfIllumMask = Save( ExtractAlpha( alb ), outputTextureDir, baseName, "selfillum", dispose: true );
+						result.SelfIllumMask = Save( alpha, outputTextureDir, baseName, "selfillum" );
 					else
-						result.Alpha = Save( ExtractAlpha( alb ), outputTextureDir, baseName, "alpha", dispose: true );
+						result.Alpha = Save( alpha, outputTextureDir, baseName, "alpha" );
 				}
 			}
 		}
@@ -102,7 +104,10 @@ public static class TextureProcessor
 		{
 			using var nrm = Load( stagingDir, mat.Nrm, maxTextureSize );
 			if ( nrm is not null )
-				result.Normal = Save( FlipGreen( nrm ), outputTextureDir, baseName, "normal", dispose: true );
+			{
+				using var flipped = FlipGreen( nrm );
+				result.Normal = Save( flipped, outputTextureDir, baseName, "normal" );
+			}
 		}
 
 		// --- Packed RMA/ORM -> roughness / metallic / ao (or one repacked RMO) ---
@@ -114,12 +119,15 @@ public static class TextureProcessor
 				var (rough, metal, ao) = RmaChannels( mat.RmaOrder );
 
 				if ( packRmo )
-					result.RoughMetalOcclusion = Save( Reorder( rma, rough, metal, ao ), outputTextureDir, baseName, "rmo", dispose: true );
+				{
+					using var reordered = Reorder( rma, rough, metal, ao );
+					result.RoughMetalOcclusion = Save( reordered, outputTextureDir, baseName, "rmo" );
+				}
 				else
 				{
-					result.Roughness = Save( ExtractChannel( rma, rough ), outputTextureDir, baseName, "roughness", dispose: true );
-					result.Metallic = Save( ExtractChannel( rma, metal ), outputTextureDir, baseName, "metallic", dispose: true );
-					result.Ao = Save( ExtractChannel( rma, ao ), outputTextureDir, baseName, "ao", dispose: true );
+					result.Roughness = SaveChannel( rma, rough, outputTextureDir, baseName, "roughness" );
+					result.Metallic = SaveChannel( rma, metal, outputTextureDir, baseName, "metallic" );
+					result.Ao = SaveChannel( rma, ao, outputTextureDir, baseName, "ao" );
 				}
 			}
 		}
@@ -137,9 +145,9 @@ public static class TextureProcessor
 		// whichever of the three exist (missing channels stay black).
 		if ( packRmo && result.RoughMetalOcclusion is null && (result.Roughness ?? result.Metallic ?? result.Ao) is not null )
 		{
-			var packed = Combine( outputTextureDir, result.Roughness, result.Metallic, result.Ao );
+			using var packed = Combine( outputTextureDir, result.Roughness, result.Metallic, result.Ao );
 			if ( packed is not null )
-				result.RoughMetalOcclusion = Save( packed, outputTextureDir, baseName, "rmo", dispose: true );
+				result.RoughMetalOcclusion = Save( packed, outputTextureDir, baseName, "rmo" );
 		}
 
 		// --- Tint mask (grayscale) - export the populated channel so it can drive optional
@@ -149,7 +157,7 @@ public static class TextureProcessor
 		{
 			using var mask = Load( stagingDir, mat.TintMask, maxTextureSize );
 			if ( mask is not null )
-				result.TintMask = Save( ExtractChannel( mask, DominantChannel( mask ) ), outputTextureDir, baseName, "tintmask", dispose: true );
+				result.TintMask = SaveChannel( mask, DominantChannel( mask ), outputTextureDir, baseName, "tintmask" );
 		}
 
 		return result;
@@ -188,8 +196,14 @@ public static class TextureProcessor
 			return null;
 
 		var bmp = Bitmap.CreateFromBytes( File.ReadAllBytes( abs ) );
-		if ( bmp is null || !bmp.IsValid )
+		if ( bmp is null )
 			return null;
+
+		if ( !bmp.IsValid )
+		{
+			bmp.Dispose();
+			return null;
+		}
 
 		return Downscale( bmp, maxSize );
 	}
@@ -213,14 +227,17 @@ public static class TextureProcessor
 		return resized;
 	}
 
-	static string Save( Bitmap bmp, string outDir, string baseName, string role, bool dispose = false )
+	static string Save( Bitmap bmp, string outDir, string baseName, string role )
 	{
 		var fileName = $"{baseName}_{role}.png";
 		File.WriteAllBytes( Path.Combine( outDir, fileName ), bmp.ToPng() );
-		if ( dispose )
-			bmp.Dispose();
-
 		return fileName;
+	}
+
+	static string SaveChannel( Bitmap src, int channel, string outDir, string baseName, string role )
+	{
+		using var extracted = ExtractChannel( src, channel );
+		return Save( extracted, outDir, baseName, role );
 	}
 
 	/// <summary>
