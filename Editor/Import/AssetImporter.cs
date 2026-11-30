@@ -186,7 +186,8 @@ public static class AssetImporter
 	/// <param name="overwriteMaterials">When false, a material whose vmat/tmat/decal already exists keeps its file and textures.</param>
 	/// <param name="overwriteMap">When false, an existing map prefab/scene is left untouched.</param>
 	/// <param name="mapOutput">Whether a map import produces a .prefab or a standalone .scene.</param>
-	public static async Task<ImportSummary> Import( ImportManifest manifest, string stagingDir, string outputRoot, CancellationToken progressToken, ImportLayout layout = ImportLayout.Grouped, string subfolder = null, Action<int, int, string> onProgress = null, bool generateLods = true, float lightScale = 1f, MaterialOutput materialOutput = MaterialOutput.Material, int perAssetFolderDepth = 0, int maxTextureSize = 0, bool overwriteModels = true, bool overwriteMaterials = true, bool overwriteMap = true, MapOutput mapOutput = MapOutput.Prefab )
+	/// <param name="flipNormalGreen">Invert normal maps' green channel (Unreal's DirectX to s&amp;box's OpenGL).</param>
+	public static async Task<ImportSummary> Import( ImportManifest manifest, string stagingDir, string outputRoot, CancellationToken progressToken, ImportLayout layout = ImportLayout.Grouped, string subfolder = null, Action<int, int, string> onProgress = null, bool generateLods = true, float lightScale = 1f, MaterialOutput materialOutput = MaterialOutput.Material, int perAssetFolderDepth = 0, int maxTextureSize = 0, bool overwriteModels = true, bool overwriteMaterials = true, bool overwriteMap = true, MapOutput mapOutput = MapOutput.Prefab, bool flipNormalGreen = true )
 	{
 		var assetsDir = FindAssetsDir( outputRoot ) ?? Sandbox.Project.Current?.GetAssetsPath();
 		if ( string.IsNullOrEmpty( assetsDir ) )
@@ -284,7 +285,7 @@ public static class AssetImporter
 			if ( !overwriteModels && File.Exists( vmdlPath ) )
 			{
 				foreach ( var mat in asset.Materials )
-					await WriteVmat( mat, MaterialBaseName( mat ), stagingDir, assetsDir, materialsDir, texturesDir, writtenVmats, summary, progressToken, maxTextureSize, overwriteMaterials );
+					await WriteVmat( mat, MaterialBaseName( mat ), stagingDir, assetsDir, materialsDir, texturesDir, writtenVmats, summary, progressToken, maxTextureSize, flipNormalGreen, overwriteMaterials );
 
 				summary.SkippedModels++;
 
@@ -317,7 +318,7 @@ public static class AssetImporter
 				// which ends up unused). So the remap must key off the material name.
 				var remapKey = !string.IsNullOrEmpty( mat.Material ) ? mat.Material : mat.Slot;
 
-				var vmatContent = await WriteVmat( mat, baseName, stagingDir, assetsDir, materialsDir, texturesDir, writtenVmats, summary, progressToken, maxTextureSize, overwriteMaterials );
+				var vmatContent = await WriteVmat( mat, baseName, stagingDir, assetsDir, materialsDir, texturesDir, writtenVmats, summary, progressToken, maxTextureSize, flipNormalGreen, overwriteMaterials );
 				remaps.Add( (remapKey, vmatContent) );
 			}
 
@@ -404,15 +405,15 @@ public static class AssetImporter
 			string written;
 			if ( materialOutput == MaterialOutput.Terrain )
 			{
-				written = WriteTerrainMaterial( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary, maxTextureSize, overwriteMaterials );
+				written = WriteTerrainMaterial( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary, maxTextureSize, flipNormalGreen, overwriteMaterials );
 			}
 			else if ( materialOutput == MaterialOutput.Decal )
 			{
-				written = WriteDecal( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary, maxTextureSize, overwriteMaterials );
+				written = WriteDecal( mat, baseName, stagingDir, assetsDir, matDir, texDir, summary, maxTextureSize, flipNormalGreen, overwriteMaterials );
 			}
 			else
 			{
-				written = await WriteVmat( mat, baseName, stagingDir, assetsDir, matDir, texDir, writtenVmats, summary, progressToken, maxTextureSize, overwriteMaterials );
+				written = await WriteVmat( mat, baseName, stagingDir, assetsDir, matDir, texDir, writtenVmats, summary, progressToken, maxTextureSize, flipNormalGreen, overwriteMaterials );
 
 				// A vmat is just a file we wrote - nothing compiles it for us here (a model
 				// would have pulled it in), so register it or it won't show in the asset
@@ -445,7 +446,7 @@ public static class AssetImporter
 	/// Returns the vmat's content path. Shared by mesh slots and standalone material imports.
 	/// </summary>
 	static async Task<string> WriteVmat( ManifestMaterial mat, string baseName, string stagingDir, string assetsDir,
-		string materialsDir, string texturesDir, Dictionary<string, string> writtenVmats, ImportSummary summary, CancellationToken token, int maxTextureSize = 0, bool overwrite = true )
+		string materialsDir, string texturesDir, Dictionary<string, string> writtenVmats, ImportSummary summary, CancellationToken token, int maxTextureSize = 0, bool flipNormalGreen = true, bool overwrite = true )
 	{
 		var cacheKey = $"{materialsDir}|{baseName}";
 		if ( writtenVmats.TryGetValue( cacheKey, out var existing ) )
@@ -466,7 +467,7 @@ public static class AssetImporter
 		var emissive = EmissiveParams( mat );
 		var alphaRole = AlphaRoleFor( mat, emissive is not null );
 
-		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, alphaRole, maxTextureSize: maxTextureSize );
+		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, alphaRole, maxTextureSize: maxTextureSize, flipNormalGreen: flipNormalGreen );
 		summary.Textures += CountTextures( tex );
 
 		// Self-illum source: dedicated emissive texture wins, else the albedo-alpha mask.
@@ -510,7 +511,7 @@ public static class AssetImporter
 	/// metallic texture has nowhere to go and is reported rather than silently dropped.
 	/// </summary>
 	static string WriteTerrainMaterial( ManifestMaterial mat, string baseName, string stagingDir, string assetsDir,
-		string materialsDir, string texturesDir, ImportSummary summary, int maxTextureSize = 0, bool overwrite = true )
+		string materialsDir, string texturesDir, ImportSummary summary, int maxTextureSize = 0, bool flipNormalGreen = true, bool overwrite = true )
 	{
 		var tmatPath = Path.Combine( materialsDir, baseName + ".tmat" );
 		if ( !overwrite && File.Exists( tmatPath ) )
@@ -519,7 +520,7 @@ public static class AssetImporter
 			return ToContentPath( assetsDir, tmatPath );
 		}
 
-		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, AlphaRole.Ignore, packRmo: false, wantHeight: true, maxTextureSize: maxTextureSize );
+		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, AlphaRole.Ignore, packRmo: false, wantHeight: true, maxTextureSize: maxTextureSize, flipNormalGreen: flipNormalGreen );
 		summary.Textures += CountTextures( tex );
 
 		var path = Path.Combine( materialsDir, baseName + ".tmat" );
@@ -552,7 +553,7 @@ public static class AssetImporter
 	/// material makes a decal that covers its whole quad.
 	/// </summary>
 	static string WriteDecal( ManifestMaterial mat, string baseName, string stagingDir, string assetsDir,
-		string materialsDir, string texturesDir, ImportSummary summary, int maxTextureSize = 0, bool overwrite = true )
+		string materialsDir, string texturesDir, ImportSummary summary, int maxTextureSize = 0, bool flipNormalGreen = true, bool overwrite = true )
 	{
 		var decalPath = Path.Combine( materialsDir, baseName + ".decal" );
 		if ( !overwrite && File.Exists( decalPath ) )
@@ -562,7 +563,7 @@ public static class AssetImporter
 		}
 
 		// Keep the albedo's alpha as the decal mask whatever the Unreal blend mode says.
-		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, AlphaRole.Ignore, packRmo: true, wantHeight: true, maxTextureSize: maxTextureSize );
+		var tex = TextureProcessor.Process( mat, stagingDir, texturesDir, baseName, AlphaRole.Ignore, packRmo: true, wantHeight: true, maxTextureSize: maxTextureSize, flipNormalGreen: flipNormalGreen );
 		summary.Textures += CountTextures( tex );
 
 		var path = Path.Combine( materialsDir, baseName + ".decal" );

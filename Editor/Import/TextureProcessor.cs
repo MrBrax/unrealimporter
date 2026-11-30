@@ -42,7 +42,7 @@ public enum AlphaRole
 /// <summary>
 /// Turns Unreal's raw exported textures into sbox-ready ones using sbox's Bitmap:
 ///  - splits RMA (R=roughness, G=metallic, B=ao) into separate grayscale maps
-///  - flips the normal's green channel (Unreal DirectX -> sbox OpenGL)
+///  - flips the normal's green channel (Unreal DirectX -> sbox OpenGL), unless told not to
 ///  - extracts the albedo's alpha to a separate map
 ///  - writes everything as &lt;base&gt;_&lt;role&gt;.png (lowercase, no dots)
 /// </summary>
@@ -53,12 +53,16 @@ public static class TextureProcessor
 	/// resources take a single RMO texture, so splitting and re-packing would be lossy churn.
 	/// </param>
 	/// <param name="wantHeight">Also process the displacement map (terrain + decal resources use it).</param>
+	/// <param name="flipNormalGreen">
+	/// Invert the normal map's green channel: Unreal's are DirectX (Y down), s&amp;box wants OpenGL (Y up).
+	/// Off for packs whose normals are already OpenGL.
+	/// </param>
 	/// <param name="maxTextureSize">
 	/// Downscale anything larger than this on the longest edge (0 = keep the source size).
 	/// Applied at LOAD time, so the channel splits and per-pixel passes below run on the
 	/// smaller bitmap too - a 4K pack imports several times faster at 1K.
 	/// </param>
-	public static ProcessedTextures Process( ManifestMaterial mat, string stagingDir, string outputTextureDir, string baseName, AlphaRole alphaRole = AlphaRole.Translucency, bool packRmo = false, bool wantHeight = false, int maxTextureSize = 0 )
+	public static ProcessedTextures Process( ManifestMaterial mat, string stagingDir, string outputTextureDir, string baseName, AlphaRole alphaRole = AlphaRole.Translucency, bool packRmo = false, bool wantHeight = false, int maxTextureSize = 0, bool flipNormalGreen = true )
 	{
 		Directory.CreateDirectory( outputTextureDir );
 		var result = new ProcessedTextures();
@@ -99,14 +103,18 @@ public static class TextureProcessor
 			}
 		}
 
-		// --- Normal (flip green) ---
+		// --- Normal ---
 		if ( !string.IsNullOrEmpty( mat.Nrm ) )
 		{
 			using var nrm = Load( stagingDir, mat.Nrm, maxTextureSize );
-			if ( nrm is not null )
+			if ( nrm is not null && flipNormalGreen )
 			{
 				using var flipped = FlipGreen( nrm );
 				result.Normal = Save( flipped, outputTextureDir, baseName, "normal" );
+			}
+			else if ( nrm is not null )
+			{
+				result.Normal = Save( nrm, outputTextureDir, baseName, "normal" );
 			}
 		}
 
