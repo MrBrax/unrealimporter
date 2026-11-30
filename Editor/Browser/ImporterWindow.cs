@@ -11,7 +11,6 @@ public static class ImporterWindow
 {
 	static PanelWindow _window;
 
-	[Menu( "Editor", "Tools/Unreal Importer" )]
 	public static void Open()
 	{
 		if ( _window is { IsOpen: true } )
@@ -30,5 +29,21 @@ public static class ImporterWindow
 		_window.Root.AddClass( "uim-root" );
 		_window.Root.StyleSheet.Parse( ImporterStyles.Sheet );
 		_window.Root.AddChild( new ImporterShell( _window ) );
+	}
+}
+
+/// <summary>
+/// The Tools menu entry. The editor rebuilds that menu from [EditorApp] widgets only, clearing anything [Menu] put there,
+/// and creates and shows the widget when picked - so this one opens the panel window instead and never appears itself.
+/// </summary>
+[EditorApp( "Unreal Importer", "move_to_inbox", "Import Unreal / Fab meshes, materials and maps into s&box" )]
+public sealed class ImporterLauncher : Widget
+{
+	public ImporterLauncher() : base( null ) { }
+
+	public override void Show()
+	{
+		ImporterWindow.Open();
+		Destroy();
 	}
 }
