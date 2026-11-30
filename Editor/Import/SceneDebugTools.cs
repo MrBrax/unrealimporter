@@ -144,11 +144,11 @@ public static class SceneDebugTools
 		return $"mainThread={mainThread} syncContext={hadContext} events={events.Count}\n" + string.Join( "\n", events );
 	}
 
-	/// <summary>TEMP: open the Unreal Importer window for UI verification.</summary>
+	/// <summary>Open the Unreal Importer window, for checking its UI.</summary>
 	[McpTool( "unreal_open_import_window" )]
 	public static string OpenImportWindow()
 	{
-		_ = new UnrealImportWindow();
+		global::UnrealImporter.Panels.ImporterWindow.Open();
 		return "opened";
 	}
 

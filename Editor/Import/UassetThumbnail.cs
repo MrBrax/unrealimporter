@@ -18,29 +18,29 @@ namespace Editor.UnrealImporter;
 /// validate the header that precedes it - verified against UE 5.x Fab packs.
 ///
 /// Extracted images are cached on disk under the project's .sbox/ folder (keyed on
-/// file mtime+size, so re-saved assets re-extract), plus an in-memory Pixmap cache
-/// because the import window rebuilds its list on every keystroke.
+/// file mtime+size, so re-saved assets re-extract), plus an in-memory texture cache
+/// because the import window rebuilds its tiles as they scroll into view.
 /// </summary>
 public static class UassetThumbnail
 {
-	// path -> pixmap (null = scanned, no thumbnail found)
-	static readonly Dictionary<string, Pixmap> memoryCache = new();
-	static readonly Dictionary<string, Task<Pixmap>> inFlight = new();
+	// path -> texture (null = scanned, no thumbnail found)
+	static readonly Dictionary<string, Texture> memoryCache = new();
+	static readonly Dictionary<string, Task<Texture>> inFlight = new();
 
 	static string CacheDir => Sandbox.Project.Current is not null
 		? Path.Combine( Sandbox.Project.Current.GetRootPath(), ".sbox", "unrealimporter", "thumbnails" )
 		: Path.Combine( Path.GetTempPath(), "unrealimporter", "thumbnails" );
 
-	/// <summary>Memory-cache lookup. True if this path has been resolved (pixmap may still be null).</summary>
-	public static bool TryGetCached( string absPath, out Pixmap pixmap )
-		=> memoryCache.TryGetValue( absPath, out pixmap );
+	/// <summary>Memory-cache lookup. True if this path has been resolved (texture may still be null).</summary>
+	public static bool TryGetCached( string absPath, out Texture texture )
+		=> memoryCache.TryGetValue( absPath, out texture );
 
 	/// <summary>
 	/// Resolve the thumbnail for a .uasset: memory cache, then disk cache, then a scan of the
 	/// file itself. Returns null if the asset has no embedded thumbnail. Safe to call
 	/// repeatedly - concurrent requests for the same path share one task.
 	/// </summary>
-	public static Task<Pixmap> LoadAsync( string absPath )
+	public static Task<Texture> LoadAsync( string absPath )
 	{
 		if ( memoryCache.TryGetValue( absPath, out var cached ) )
 			return Task.FromResult( cached );
@@ -53,23 +53,29 @@ public static class UassetThumbnail
 		return task;
 	}
 
-	static async Task<Pixmap> Load( string absPath )
+	static async Task<Texture> Load( string absPath )
 	{
-		string imagePath = null;
+		Bitmap bitmap = null;
 		try
 		{
-			// File IO + scanning off the main thread; only the Pixmap itself is created back on it.
-			imagePath = await Task.Run( () => ResolveCacheFile( absPath ) );
+			// File IO, scanning and decoding off the main thread; only the texture is made back on it.
+			bitmap = await Task.Run( () =>
+			{
+				var imagePath = ResolveCacheFile( absPath );
+				return imagePath is null ? null : Bitmap.CreateFromBytes( File.ReadAllBytes( imagePath ) );
+			} );
 		}
 		catch ( Exception e )
 		{
 			Log.Warning( $"Thumbnail extraction failed for {absPath}: {e.Message}" );
 		}
 
-		var pixmap = imagePath is not null ? Pixmap.FromFile( imagePath ) : null;
-		memoryCache[absPath] = pixmap;
+		var texture = bitmap?.ToTexture( false );
+		bitmap?.Dispose();
+
+		memoryCache[absPath] = texture;
 		inFlight.Remove( absPath );
-		return pixmap;
+		return texture;
 	}
 
 	/// <summary>

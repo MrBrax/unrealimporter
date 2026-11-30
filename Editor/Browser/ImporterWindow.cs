@@ -1,0 +1,34 @@
+using Editor;
+using Sandbox;
+
+namespace UnrealImporter.Panels;
+
+/// <summary>
+/// Opens the Unreal Importer: pick an Unreal project, tick the static meshes and materials to bring over, and export
+/// them to s&amp;box (FBX + vmat + vmdl) through a headless Unreal pass. A panel UI window, not a Qt widget.
+/// </summary>
+public static class ImporterWindow
+{
+	static PanelWindow _window;
+
+	[Menu( "Editor", "Tools/Unreal Importer" )]
+	public static void Open()
+	{
+		if ( _window is { IsOpen: true } )
+		{
+			_window.Show();
+			_window.Focus();
+			return;
+		}
+
+		_window = new PanelWindow( "Unreal Importer", new Vector2( 1440, 880 ) )
+		{
+			BackgroundColor = ImporterStyles.Background,
+			MinSize = new Vector2( 1040, 600 )
+		};
+
+		_window.Root.AddClass( "uim-root" );
+		_window.Root.StyleSheet.Parse( ImporterStyles.Sheet );
+		_window.Root.AddChild( new ImporterShell( _window ) );
+	}
+}
