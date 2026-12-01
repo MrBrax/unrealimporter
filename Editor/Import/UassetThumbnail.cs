@@ -62,7 +62,7 @@ public static class UassetThumbnail
 			bitmap = await Task.Run( () =>
 			{
 				var imagePath = ResolveCacheFile( absPath );
-				return imagePath is null ? null : Bitmap.CreateFromBytes( File.ReadAllBytes( imagePath ) );
+				return imagePath is null ? null : SwapRedBlue( Bitmap.CreateFromBytes( File.ReadAllBytes( imagePath ) ) );
 			} );
 		}
 		catch ( Exception e )
@@ -76,6 +76,23 @@ public static class UassetThumbnail
 		memoryCache[absPath] = texture;
 		inFlight.Remove( absPath );
 		return texture;
+	}
+
+	/// <summary>
+	/// Unreal compresses thumbnails straight from its BGRA pixel buffer but labels the image RGB, so both the PNG and
+	/// the JPEG ones decode with red and blue swapped (yellow reads cyan). Verified against the textures' own pixels.
+	/// </summary>
+	static Bitmap SwapRedBlue( Bitmap bitmap )
+	{
+		if ( bitmap is null )
+			return null;
+
+		var pixels = bitmap.GetPixels();
+		for ( var i = 0; i < pixels.Length; i++ )
+			pixels[i] = new Color( pixels[i].b, pixels[i].g, pixels[i].r, pixels[i].a );
+
+		bitmap.SetPixels( pixels );
+		return bitmap;
 	}
 
 	/// <summary>
