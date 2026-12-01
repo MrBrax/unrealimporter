@@ -404,19 +404,32 @@ internal static class ImporterStyles
 		.uim .crumb
 		{
 			flex-shrink: 1;
-			min-width: 0px;
+			min-width: 28px;
 			padding: 3px 6px;
 			border-radius: 4px;
 			color: $dim;
 			white-space: nowrap;
+			overflow: hidden;
 			cursor: pointer;
+		}
+
+		.uim .crumb .label
+		{
+			white-space: nowrap;
+			overflow: hidden;
+			text-overflow: ellipsis;
 		}
 
 		.uim .crumb:hover { background-color: $hover; color: $bright; }
 		.uim .crumb.current { color: $bright; font-weight: 600; flex-shrink: 0; }
 		.uim .crumb-separator { color: $faint; font-size: 14px; }
 
-		.uim .content-head .toggle { padding: 4px 6px; }
+		.uim .content-head .toggle, .uim .content-head .field-label { flex-shrink: 0; }
+		.uim .content-head .breadcrumb { flex-shrink: 1; min-width: 60px; }
+		.uim .content-head .head-note { flex-shrink: 1; min-width: 0px; }
+		.uim .content-head .toggle { padding: 4px 6px; align-items: center; }
+		.uim .content-head .toggle .stack { flex-shrink: 0; }
+		.uim .crumb-separator { flex-shrink: 0; }
 		.uim .content-head .toggle-title { color: $dim; }
 
 		.uim .content
