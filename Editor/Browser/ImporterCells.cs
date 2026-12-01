@@ -10,13 +10,15 @@ namespace UnrealImporter.Panels;
 /// </summary>
 internal sealed class AssetCell : Panel
 {
+	readonly ImporterShell _shell;
 	readonly CatalogEntry _entry;
 	readonly Panel _thumb;
-	readonly Label _check, _meta, _triangles;
+	readonly Label _check, _meta, _triangles, _nanite;
 	long _shownTriangles = -2;
 
 	public AssetCell( ImporterShell shell, CatalogEntry entry, BrowserView view )
 	{
+		_shell = shell;
 		_entry = entry;
 		AddClass( "asset" );
 		AddClass( ViewClass( view ) );
@@ -30,6 +32,7 @@ internal sealed class AssetCell : Panel
 			_thumb = Kit.Box( this, "thumb" );
 			Kit.Icon( _thumb, KindIcon( entry.Kind ), "placeholder" );
 			Kit.Text( this, entry.Name, "name" );
+			_nanite = Kit.Text( this, "Nanite", "nanite-chip hidden" );
 			Kit.Text( this, KindName( entry.Kind ), "column kind" );
 			_triangles = Kit.Text( this, "", "column number" );
 			Kit.Text( this, Kit.FormatSize( entry.SizeBytes ), "column number" );
@@ -41,6 +44,7 @@ internal sealed class AssetCell : Panel
 			Kit.Icon( _thumb, KindIcon( entry.Kind ), "placeholder" );
 			_check = Kit.Icon( _thumb, CheckIcon( entry ), "check" );
 			Kit.Icon( _thumb, KindIcon( entry.Kind ), "badge" ).Tooltip = KindName( entry.Kind );
+			_nanite = Kit.Text( _thumb, "Nanite", "nanite-chip hidden" );
 
 			var info = Kit.Box( this, "info" );
 			Kit.Text( info, entry.Name, "name" );
@@ -70,11 +74,18 @@ internal sealed class AssetCell : Panel
 		SetClass( "selected", _entry.Selected );
 		_check.Text = CheckIcon( _entry );
 
-		if ( _shownTriangles == _entry.Triangles )
+		var exported = _shell.Settings.ExportTriangles( _entry );
+		if ( _shownTriangles == exported )
 			return;
 
-		_shownTriangles = _entry.Triangles;
-		var triangles = _entry.Triangles >= 0 ? $"{Kit.FormatCount( _entry.Triangles )} tris" : "";
+		_shownTriangles = exported;
+		var approximate = _entry.IsNanite && _shell.Settings.Nanite == NaniteMode.Percent ? "~" : "";
+		var triangles = exported >= 0 ? $"{approximate}{Kit.FormatCount( exported )} tris" : "";
+
+		_nanite.SetClass( "hidden", !_entry.IsNanite );
+		_nanite.Tooltip = _entry.IsNanite
+			? $"Nanite mesh: {_entry.NaniteTriangles:N0} source triangles, {_entry.Triangles:N0} in the fallback the pack ships. Imports with {exported:N0} with the Nanite setting."
+			: null;
 
 		if ( _triangles is not null )
 			_triangles.Text = triangles;

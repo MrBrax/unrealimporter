@@ -547,6 +547,21 @@ internal static class ImporterStyles
 			background-color: rgba(11, 12, 15, 0.7);
 		}
 
+		.uim .nanite-chip
+		{
+			flex-shrink: 0;
+			padding: 1px 5px;
+			border-radius: 3px;
+			font-size: 10px;
+			font-weight: 700;
+			color: #f0c879;
+			background-color: rgba(58, 46, 22, 0.85);
+		}
+
+		.uim .thumb .nanite-chip { position: absolute; bottom: 4px; left: 4px; }
+		.uim .asset.medium .thumb .nanite-chip { display: none; }
+		.uim .asset.details .nanite-chip { margin-right: 4px; }
+
 		.uim .asset.mesh .badge { color: $mesh; }
 		.uim .asset.material .badge { color: $material; }
 		.uim .asset.map .badge { color: $map; }

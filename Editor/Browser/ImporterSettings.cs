@@ -13,6 +13,19 @@ internal enum BrowserView
 	Details,
 }
 
+/// <summary>What a Nanite mesh exports as.</summary>
+internal enum NaniteMode
+{
+	/// <summary>The reduced mesh Unreal builds for non-Nanite rendering, as the pack set it up.</summary>
+	Fallback,
+
+	/// <summary>The fallback rebuilt at a percentage of the source triangles.</summary>
+	Percent,
+
+	/// <summary>The full-detail source, often millions of triangles.</summary>
+	Source,
+}
+
 internal enum KindFilter
 {
 	All,
@@ -39,6 +52,9 @@ internal sealed class ImporterSettings
 	public static readonly MaterialOutput[] MaterialOutputs = [MaterialOutput.Material, MaterialOutput.Terrain, MaterialOutput.Decal];
 	public static readonly MapOutput[] MapOutputs = [MapOutput.Prefab, MapOutput.Scene];
 
+	/// <summary>Percent of a Nanite mesh's source triangles its fallback is rebuilt at, for <see cref="NaniteMode.Percent"/>.</summary>
+	public static readonly float[] NanitePercents = [1, 2, 5, 10, 25];
+
 	/// <summary>0 = keep the source size.</summary>
 	public static readonly int[] TextureSizes = [0, 4096, 2048, 1024, 512];
 
@@ -52,6 +68,8 @@ internal sealed class ImporterSettings
 	public int MaterialOutputIndex { get => _materialOutput; set => Store( "unreal_import_material_output", _materialOutput = Math.Clamp( value, 0, MaterialOutputs.Length - 1 ) ); }
 	public int TextureSizeIndex { get => _textureSize; set => Store( "unreal_import_max_texture_size", _textureSize = Math.Clamp( value, 0, TextureSizes.Length - 1 ) ); }
 	public bool FlipNormalY { get => _flipNormalY; set => Store( "unreal_import_flip_normal_y", _flipNormalY = value ); }
+	public NaniteMode Nanite { get => (NaniteMode)_nanite; set => Store( "unreal_import_nanite", _nanite = (int)value ); }
+	public int NanitePercentIndex { get => _nanitePercent; set => Store( "unreal_import_nanite_percent", _nanitePercent = Math.Clamp( value, 0, NanitePercents.Length - 1 ) ); }
 	public int MapOutputIndex { get => _mapOutput; set => Store( "unreal_import_map_output", _mapOutput = Math.Clamp( value, 0, MapOutputs.Length - 1 ) ); }
 	public bool OverwriteModels { get => _overwriteModels; set => Store( "unreal_import_overwrite_models", _overwriteModels = value ); }
 	public bool OverwriteMaterials { get => _overwriteMaterials; set => Store( "unreal_import_overwrite_materials", _overwriteMaterials = value ); }
@@ -68,10 +86,38 @@ internal sealed class ImporterSettings
 	public MapOutput MapOutput => MapOutputs[MapOutputIndex];
 	public int MaxTextureSize => TextureSizes[TextureSizeIndex];
 
+	public float NanitePercent => NanitePercents[NanitePercentIndex];
+
+	/// <summary>The exporter's UE_EXPORT_NANITE value.</summary>
+	public string NaniteArgument => Nanite switch
+	{
+		NaniteMode.Source => "source",
+		NaniteMode.Percent => $"percent:{NanitePercent.ToString( System.Globalization.CultureInfo.InvariantCulture )}",
+		_ => "fallback",
+	};
+
+	/// <summary>
+	/// Triangles a mesh will have once imported, with the Nanite setting applied. A rebuilt fallback's count is the
+	/// source's scaled down, so it's approximate. -1 while unknown.
+	/// </summary>
+	public long ExportTriangles( CatalogEntry entry )
+	{
+		if ( !entry.IsNanite )
+			return entry.Triangles;
+
+		return Nanite switch
+		{
+			NaniteMode.Source => entry.NaniteTriangles,
+			NaniteMode.Percent => (long)(entry.NaniteTriangles * NanitePercent / 100f),
+			_ => entry.Triangles,
+		};
+	}
+
 	/// <summary>Classic Source writes off the Assets root, so it's the one layout that needs no output folder.</summary>
 	public bool HasOutput => Layout == ImportLayout.ClassicSource || !string.IsNullOrEmpty( OutputFolder );
 
 	string _projectPath, _outputFolder, _subfolder;
+	int _nanite, _nanitePercent;
 	int _layout, _perAssetDepth, _materialOutput, _textureSize, _mapOutput, _view, _kind, _sort;
 	bool _lods, _flipNormalY, _overwriteModels, _overwriteMaterials, _overwriteMap, _includeSubfolders, _sortDescending;
 	float _lightScale;
@@ -90,6 +136,8 @@ internal sealed class ImporterSettings
 		_materialOutput = Math.Clamp( EditorCookie.Get( "unreal_import_material_output", 0 ), 0, MaterialOutputs.Length - 1 );
 		_textureSize = Math.Clamp( EditorCookie.Get( "unreal_import_max_texture_size", 0 ), 0, TextureSizes.Length - 1 );
 		_flipNormalY = EditorCookie.Get( "unreal_import_flip_normal_y", true );
+		_nanite = Math.Clamp( EditorCookie.Get( "unreal_import_nanite", 0 ), 0, 2 );
+		_nanitePercent = Math.Clamp( EditorCookie.Get( "unreal_import_nanite_percent", 1 ), 0, NanitePercents.Length - 1 );
 		_mapOutput = Math.Clamp( EditorCookie.Get( "unreal_import_map_output", 0 ), 0, MapOutputs.Length - 1 );
 		_overwriteModels = EditorCookie.Get( "unreal_import_overwrite_models", true );
 		_overwriteMaterials = EditorCookie.Get( "unreal_import_overwrite_materials", true );

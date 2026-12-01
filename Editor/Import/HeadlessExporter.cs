@@ -67,7 +67,11 @@ public static class HeadlessExporter
 	/// with or without -stdout), but the log FILE gets every line. Invoked on the calling
 	/// thread's context.
 	/// </param>
-	public static async Task<ExportResult> Run( string editorCmd, string uprojectPath, IEnumerable<string> gameAssetPaths, string scriptPath, CancellationToken progressToken, string mapGamePath = null, Action<ExportEvent> onProgress = null )
+	/// <param name="naniteMode">
+	/// What Nanite meshes export as, passed to the script as UE_EXPORT_NANITE: "fallback" (the reduced mesh the pack
+	/// ships), "percent:N" (the fallback rebuilt at N percent of the source) or "source" (full detail).
+	/// </param>
+	public static async Task<ExportResult> Run( string editorCmd, string uprojectPath, IEnumerable<string> gameAssetPaths, string scriptPath, CancellationToken progressToken, string mapGamePath = null, Action<ExportEvent> onProgress = null, string naniteMode = "fallback" )
 	{
 		var result = new ExportResult();
 
@@ -128,6 +132,7 @@ public static class HeadlessExporter
 		psi.EnvironmentVariables["UE_EXPORT_ASSETS_FILE"] = assetsFile;
 		if ( !string.IsNullOrEmpty( mapGamePath ) )
 			psi.EnvironmentVariables["UE_EXPORT_MAP"] = mapGamePath;
+		psi.EnvironmentVariables["UE_EXPORT_NANITE"] = naniteMode ?? "fallback";
 
 		try
 		{

@@ -38,6 +38,12 @@ Configuration (env vars override the CONFIG defaults below):
   UE_EXPORT_MAX_MESH_PLACEMENTS  per-mesh total placement cap in scene mode (default 2000).
                     A mesh placed more often than this is scatter (PCG grass chunks etc.) -
                     all its placements are dropped, with a warning. 0 disables.
+  UE_EXPORT_NANITE  what a Nanite mesh exports as:
+                      "fallback" (default) - the reduced mesh Unreal builds for non-Nanite
+                                   rendering, as the pack set it up
+                      "percent:N" - the fallback rebuilt at N percent of the source
+                                   triangles (in memory only, the package isn't saved)
+                      "source"   - the full-detail Nanite source, often millions of triangles
 
 Example command line (PowerShell):
   $env:UE_EXPORT_OUT   = "C:\\Temp\\ue_stage"
@@ -209,13 +215,56 @@ def export_one(asset, out_dir, extension, options=None):
     return rel.replace(os.sep, "/")
 
 
-def fbx_options():
+def fbx_options(export_source=False):
     opt = unreal.FbxExportOption()
     opt.collision = False
     opt.level_of_detail = False     # export LOD0 only; s&box auto-LOD handles the rest
     opt.vertex_color = True
-    opt.export_source_mesh = True
+    # For a Nanite mesh, True writes the full-detail source and False the fallback mesh
+    # (LOD0 of the render data). Non-Nanite meshes export the same either way.
+    opt.export_source_mesh = export_source
     return opt
+
+
+def nanite_mode():
+    """("fallback" | "percent" | "source", percent as a 0-1 fraction) from UE_EXPORT_NANITE."""
+    raw = (os.environ.get("UE_EXPORT_NANITE") or "fallback").strip().lower()
+    if raw.startswith("percent:"):
+        try:
+            return "percent", min(max(float(raw.split(":", 1)[1]) / 100.0, 0.0001), 1.0)
+        except ValueError:
+            warn("UE_EXPORT_NANITE: bad percentage '{}', using the fallback".format(raw))
+            return "fallback", 1.0
+    return ("source" if raw == "source" else "fallback"), 1.0
+
+
+def is_nanite(mesh):
+    try:
+        return bool(mesh.get_editor_property("nanite_settings").get_editor_property("enabled"))
+    except Exception:
+        return False
+
+
+def prepare_nanite(mesh, mode, percent):
+    """Point a Nanite mesh's fallback at the wanted size before export; returns export_source.
+
+    Setting nanite_settings on the mesh itself runs Unreal's post-edit change, which rebuilds
+    the render data (and so the fallback) - seconds for a multi-million triangle mesh. The
+    StaticMeshEditorSubsystem route doesn't exist in -run=pythonscript, so it isn't used.
+    Nothing is saved: the change lives in this headless session only."""
+    if not is_nanite(mesh):
+        return False
+    if mode == "source":
+        return True
+    if mode == "percent":
+        try:
+            settings = mesh.get_editor_property("nanite_settings")
+            settings.set_editor_property("fallback_target", unreal.NaniteFallbackTarget.PERCENT_TRIANGLES)
+            settings.set_editor_property("fallback_percent_triangles", percent)
+            mesh.set_editor_property("nanite_settings", settings)
+        except Exception as e:
+            warn("  ! couldn't rebuild the Nanite fallback of {}: {} - exporting it as shipped".format(mesh.get_name(), e))
+    return False
 
 
 def list_static_meshes(paths):
@@ -771,12 +820,14 @@ def export_meshes(meshes, out_dir, manifest, exported_textures=None, offset=0, t
     if exported_textures is None:
         exported_textures = {}   # texture object path -> exported relpath (dedupe shared textures)
     total = total or len(meshes)
+    mode, percent = nanite_mode()
 
     for i, mesh in enumerate(meshes):
         name = mesh.get_name()
         log("[{}/{}] {}".format(offset + i + 1, total, name))
 
-        fbx_rel = export_one(mesh, out_dir, "fbx", options=fbx_options())
+        export_source = prepare_nanite(mesh, mode, percent)
+        fbx_rel = export_one(mesh, out_dir, "fbx", options=fbx_options(export_source))
         if fbx_rel is None:
             continue
 

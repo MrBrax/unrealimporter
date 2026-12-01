@@ -15,6 +15,17 @@ public class MeshStats
 	public long Materials { get; set; } = -1;
 	public long LODs { get; set; } = -1;
 
+	/// <summary>
+	/// Nanite source triangles, or -1 when the mesh isn't Nanite. <see cref="Triangles"/> is then the fallback mesh
+	/// (what non-Nanite rendering draws, and what exports by default), not the full detail.
+	/// </summary>
+	public long NaniteTriangles { get; set; } = -1;
+
+	/// <summary>Which version of this parser read it; older entries re-parse.</summary>
+	public int Format { get; set; }
+
+	public bool IsNanite => NaniteTriangles >= 0;
+
 	/// <summary>Source file stamp this was read from - stale entries re-parse.</summary>
 	public long Mtime { get; set; }
 	public long Size { get; set; }
@@ -40,7 +51,10 @@ public static class UassetMeshStats
 
 	static readonly ConcurrentDictionary<string, MeshStats> cache = new( StringComparer.OrdinalIgnoreCase );
 	static readonly ConcurrentDictionary<string, Task<MeshStats>> inFlight = new( StringComparer.OrdinalIgnoreCase );
-	static readonly SemaphoreSlim ioGate = new( 2 );   // don't hammer the disk when a folder expands
+	static readonly SemaphoreSlim ioGate = new( 2 );
+
+	/// <summary>Bumped when the parser learns a new tag, so cached entries without it are read again.</summary>
+	const int CurrentFormat = 2;   // don't hammer the disk when a folder expands
 
 	static bool diskCacheLoaded;
 	static int saveScheduled;
@@ -57,7 +71,7 @@ public static class UassetMeshStats
 		if ( cache.TryGetValue( absPath, out stats ) )
 		{
 			var fi = new FileInfo( absPath );
-			if ( fi.Exists && fi.LastWriteTimeUtc.Ticks == stats.Mtime && fi.Length == stats.Size )
+			if ( fi.Exists && fi.LastWriteTimeUtc.Ticks == stats.Mtime && fi.Length == stats.Size && stats.Format == CurrentFormat )
 				return true;
 
 			cache.TryRemove( absPath, out _ );
@@ -129,6 +143,8 @@ public static class UassetMeshStats
 			Vertices = TagValue( data, "Vertices" ),
 			Materials = TagValue( data, "Materials" ),
 			LODs = TagValue( data, "LODs" ),
+			NaniteTriangles = TagText( data, "NaniteEnabled" ) == "True" ? TagValue( data, "NaniteTriangles" ) : -1,
+			Format = CurrentFormat,
 			Mtime = fi.LastWriteTimeUtc.Ticks,
 			Size = fi.Length,
 		};
@@ -149,6 +165,10 @@ public static class UassetMeshStats
 	/// occurrences of the word elsewhere can't false-positive.
 	/// </summary>
 	static long TagValue( ReadOnlySpan<byte> data, string key )
+		=> long.TryParse( TagText( data, key ), out var v ) ? v : -1;
+
+	/// <summary>Asset-registry tag <paramref name="key"/>'s value as text, null when absent.</summary>
+	static string TagText( ReadOnlySpan<byte> data, string key )
 	{
 		Span<byte> pattern = stackalloc byte[4 + key.Length + 1];
 		BitConverter.TryWriteBytes( pattern, key.Length + 1 );
@@ -157,18 +177,17 @@ public static class UassetMeshStats
 
 		var at = data.IndexOf( pattern );
 		if ( at < 0 )
-			return -1;
+			return null;
 
 		var vpos = at + pattern.Length;
 		if ( vpos + 4 > data.Length )
-			return -1;
+			return null;
 
 		int vlen = BitConverter.ToInt32( data[vpos..] );
 		if ( vlen <= 1 || vlen > 64 || vpos + 4 + vlen > data.Length )
-			return -1;
+			return null;
 
-		var s = Encoding.ASCII.GetString( data.Slice( vpos + 4, vlen - 1 ) );
-		return long.TryParse( s, out var v ) ? v : -1;
+		return Encoding.ASCII.GetString( data.Slice( vpos + 4, vlen - 1 ) );
 	}
 
 	// ---- disk cache ----

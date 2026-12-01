@@ -98,7 +98,7 @@ internal sealed partial class ImporterShell
 		try
 		{
 			var export = await HeadlessExporter.Run( editorCmd, Catalog.UprojectPath, selected.Select( x => x.GamePath ), script, token,
-				mapGamePath: map?.GamePath, onProgress: ev => ApplyProgress( progress, ev ) );
+				mapGamePath: map?.GamePath, onProgress: ev => ApplyProgress( progress, ev ), naniteMode: Settings.NaniteArgument );
 
 			if ( !export.Success )
 			{

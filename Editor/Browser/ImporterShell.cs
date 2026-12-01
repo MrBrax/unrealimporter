@@ -33,6 +33,7 @@ internal sealed partial class ImporterShell : Panel
 	CatalogEntry _anchor;
 	CancellationTokenSource _busy;
 	int _shownVersion = -1;
+	string _shownNanite;
 
 	bool IsBusy => _busy is not null;
 	string SearchTerm => _search.Text?.Trim() ?? "";
@@ -138,10 +139,11 @@ internal sealed partial class ImporterShell : Panel
 		_importButton.Tooltip = blocker ?? "Export the ticked assets from Unreal and import them here";
 		_outputPath.Text = Settings.OutputDisplay();
 
-		if ( _shownVersion == Catalog.Version )
+		if ( _shownVersion == Catalog.Version && _shownNanite == Settings.NaniteArgument )
 			return;
 
 		_shownVersion = Catalog.Version;
+		_shownNanite = Settings.NaniteArgument;
 		UpdateSelectionSummary();
 	}
 
@@ -470,7 +472,7 @@ internal sealed partial class ImporterShell : Panel
 		IOrderedEnumerable<CatalogEntry> sorted = Settings.Sort switch
 		{
 			SortKey.Kind => Settings.SortDescending ? entries.OrderByDescending( x => x.Kind ) : entries.OrderBy( x => x.Kind ),
-			SortKey.Triangles => Settings.SortDescending ? entries.OrderByDescending( x => x.Triangles ) : entries.OrderBy( x => x.Triangles ),
+			SortKey.Triangles => Settings.SortDescending ? entries.OrderByDescending( Settings.ExportTriangles ) : entries.OrderBy( Settings.ExportTriangles ),
 			SortKey.Size => Settings.SortDescending ? entries.OrderByDescending( x => x.SizeBytes ) : entries.OrderBy( x => x.SizeBytes ),
 			_ => Settings.SortDescending ? entries.OrderByDescending( x => x.Name, byName ) : entries.OrderBy( x => x.Name, byName ),
 		};
@@ -526,7 +528,7 @@ internal sealed partial class ImporterShell : Panel
 		if ( selected.Count > meshes ) parts.Add( Kit.Plural( selected.Count - meshes, "material", "materials" ) );
 		parts.Add( Kit.FormatSize( selected.Sum( x => x.SizeBytes ) ) );
 
-		var triangles = selected.Sum( x => Math.Max( 0, x.Triangles ) );
+		var triangles = selected.Sum( x => Math.Max( 0, Settings.ExportTriangles( x ) ) );
 		var stillReading = selected.Any( x => x.Kind == AssetKind.Mesh && x.Triangles < 0 );
 		if ( triangles > 0 )
 			parts.Add( $"{Kit.FormatCount( triangles )}{(stillReading ? "+" : "")} tris" );
@@ -581,6 +583,16 @@ internal sealed partial class ImporterShell : Panel
 			() => Settings.FlipNormalY, x => Settings.FlipNormalY = x );
 
 		var meshes = Section( list, "Meshes", "view_in_ar" );
+		Kit.Text( meshes, "Nanite meshes import as", "field-label" );
+		Kit.Choices( meshes,
+		[
+			("compress", "Unreal's fallback", "The reduced mesh the pack ships for non-Nanite rendering. Usually a few thousand triangles and close to the source in looks."),
+			("tune", "Reduced from the source", "The fallback rebuilt at a percentage of the source's triangles. Takes a few seconds a mesh in Unreal."),
+			("deblur", "Full source", "Every triangle Nanite has: often millions a mesh, and tens of megabytes."),
+		], () => (int)Settings.Nanite, x => Settings.Nanite = (NaniteMode)x );
+		var percent = meshes.AddChild( new ShownWhen( () => Settings.Nanite == NaniteMode.Percent ) );
+		Kit.Segmented( percent, ["1%", "2%", "5%", "10%", "25%"], () => Settings.NanitePercentIndex, x => Settings.NanitePercentIndex = x );
+		Kit.Text( meshes, "Triangle counts on the tiles follow this; Nanite meshes are marked.", "hint" );
 		Kit.Toggle( meshes, "Generate LODs", "A five-level automatic chain. Off keeps full detail at every distance.",
 			() => Settings.GenerateLods, x => Settings.GenerateLods = x );
 

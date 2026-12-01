@@ -30,10 +30,18 @@ internal sealed class CatalogEntry
 	public string Name;
 	public CatalogFolder Folder;
 	public long SizeBytes;      // .uasset on disk (uncooked, so this is the whole asset)
-	public long Triangles = -1; // meshes only: from the uasset's asset-registry tags; -1 until read
+	public long Triangles = -1; // meshes only: from the uasset's asset-registry tags; -1 until read. Nanite: the fallback
+	public long NaniteTriangles = -1; // Nanite meshes only: the full-detail source
 	public bool Selected;
 
 	public bool IsSelectable => Kind != AssetKind.Map;
+	public bool IsNanite => NaniteTriangles >= 0;
+
+	public void ApplyStats( MeshStats stats )
+	{
+		Triangles = stats.Triangles;
+		NaniteTriangles = stats.NaniteTriangles;
+	}
 }
 
 internal sealed class CatalogFolder
@@ -145,7 +153,7 @@ internal sealed class ImporterCatalog
 		};
 
 		if ( kind == AssetKind.Mesh && UassetMeshStats.TryGetCached( file.FullName, out var stats ) && stats is not null )
-			entry.Triangles = stats.Triangles;
+			entry.ApplyStats( stats );
 
 		Entries.Add( entry );
 		folder.Entries.Add( entry );
@@ -267,7 +275,7 @@ internal sealed class ImporterCatalog
 			if ( stats is null )
 				continue;
 
-			entry.Triangles = stats.Triangles;
+			entry.ApplyStats( stats );
 			Version++;
 		}
 	}
