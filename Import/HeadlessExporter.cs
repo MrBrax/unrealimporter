@@ -30,22 +30,22 @@ public record ExportEvent( int? Done, int? Total, string Message );
 /// </summary>
 public static class HeadlessExporter
 {
-	/// <summary>Find ue_export.py shipped in this library's Tools folder.</summary>
+	/// <summary>Find ue_export.py shipped in this library's Tools folder, dropped somewhere in the project's Editor folder.</summary>
 	public static string FindExportScript()
 	{
 		var root = Sandbox.Project.Current?.GetRootPath();
-		if ( !string.IsNullOrEmpty( root ) )
-		{
-			var direct = Path.Combine( root, "Libraries", "unrealimporter", "Tools", "ue_export.py" );
-			if ( File.Exists( direct ) )
-				return direct;
+		if ( string.IsNullOrEmpty( root ) )
+			return null;
 
-			var hit = Directory.EnumerateFiles( root, "ue_export.py", SearchOption.AllDirectories ).FirstOrDefault();
-			if ( hit != null )
-				return hit;
-		}
+		var direct = Path.Combine( root, "Editor", "Libraries", "unrealimporter", "Tools", "ue_export.py" );
+		if ( File.Exists( direct ) )
+			return direct;
 
-		return null;
+		var editorFolder = Path.Combine( root, "Editor" );
+		if ( !Directory.Exists( editorFolder ) )
+			return null;
+
+		return Directory.EnumerateFiles( editorFolder, "ue_export.py", SearchOption.AllDirectories ).FirstOrDefault();
 	}
 
 	/// <summary>Convert a Content-relative .uasset file path to a /Game object path.</summary>

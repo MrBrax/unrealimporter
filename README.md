@@ -1,6 +1,6 @@
 # Unreal Importer
 
-An s&box editor library that imports Unreal Engine / Fab static meshes into s&box as
+A drop-in s&box editor tool that imports Unreal Engine / Fab static meshes into s&box as
 `.vmdl` + `.vmat` + textures.
 
 It drives a headless Unreal pass (`UnrealEditor-Cmd.exe -run=pythonscript`) to pull raw
@@ -40,16 +40,21 @@ leave it empty to write straight into `Assets/models` and `Assets/materials`.
 | Stage | Where | What |
 | --- | --- | --- |
 | Export | `Tools/ue_export.py` | Runs inside headless Unreal. Emits FBX + PNG + `manifest.json` per mesh. Produces nothing s&box specific. |
-| Import | `Editor/Import/AssetImporter.cs` | Reads the manifest, generates `.vmdl` / `.vmat` via `Kv3Writer`. |
-| Textures | `Editor/Import/TextureProcessor.cs` | RMA channel splitting, normal-map green flip, tint baking. |
-| Engine lookup | `Editor/Import/UnrealLocator.cs` | Finds `UnrealEditor-Cmd.exe` for the project's engine version. |
+| Import | `Import/AssetImporter.cs` | Reads the manifest, generates `.vmdl` / `.vmat` via `Kv3Writer`. |
+| Textures | `Import/TextureProcessor.cs` | RMA channel splitting, normal-map green flip, tint baking. |
+| Engine lookup | `Import/UnrealLocator.cs` | Finds `UnrealEditor-Cmd.exe` for the project's engine version. |
 
-## Installing as a submodule
+## Installing
+
+The repo is plain editor code with no `.sbproj`: drop it anywhere inside your project's
+`Editor` folder and it compiles into the editor assembly. As a submodule:
 
 ```
-git submodule add https://github.com/MrBrax/unrealimporter.git Libraries/unrealimporter
+git submodule add https://github.com/MrBrax/unrealimporter.git Editor/Libraries/unrealimporter
 ```
 
-It must live at `Libraries/unrealimporter` — `HeadlessExporter.FindExportScript()` looks
-for `Tools/ue_export.py` there first (it does fall back to a recursive search of the
-project root).
+Don't put it under a folder named `Editor` or `UnitTest` inside the project's `Editor`
+folder: s&box skips folders with those names when compiling.
+
+`HeadlessExporter.FindExportScript()` looks for `Tools/ue_export.py` at
+`Editor/Libraries/unrealimporter` first, then searches the rest of the `Editor` folder.
